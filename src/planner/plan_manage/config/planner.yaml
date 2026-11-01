@@ -47,6 +47,8 @@ scan_planner_node:
     grid_map.p_max: 0.98
     grid_map.p_occ: 0.80
     grid_map.max_ray_length: 5.0
+    # 体素最后命中后保留时间，秒；<=0 关闭。3 秒为初始调试值。
+    grid_map.voxel_timeout: 3.0
     grid_map.vis_height: 0.3
     grid_map.show_occ_time: false
 
