@@ -233,27 +233,32 @@ bool RayCaster::setInput(const Eigen::Vector3d& start,
   // max_ = max;
   // min_ = min;
 
+  // 取出开始的体素（点云处）和结束的体素（雷达处）
   x_ = (int)std::floor(start_.x());
   y_ = (int)std::floor(start_.y());
   z_ = (int)std::floor(start_.z());
   endX_ = (int)std::floor(end_.x());
   endY_ = (int)std::floor(end_.y());
   endZ_ = (int)std::floor(end_.z());
+  // 方向和距离，感觉没有什么作用（确实后面实现也没有怎么用到）
   direction_ = (end_ - start_);
   maxDist_ = direction_.squaredNorm();
 
   // Break out direction vector.
+  // 索引差
   dx_ = endX_ - x_;
   dy_ = endY_ - y_;
   dz_ = endZ_ - z_;
 
   // Direction to increment x,y,z when stepping.
+  // 下一步是该正方向还是负方向还是不移动
   stepX_ = (int)signum((int)dx_);
   stepY_ = (int)signum((int)dy_);
   stepZ_ = (int)signum((int)dz_);
 
   // See description above. The initial values depend on the fractional
   // part of the origin.
+  // 
   tMaxX_ = intbound(start_.x(), dx_);
   tMaxY_ = intbound(start_.y(), dy_);
   tMaxZ_ = intbound(start_.z(), dz_);

@@ -292,7 +292,10 @@ private:
 /* ============================== definition of inline function
  * ============================== */
 
+// 存在两个toAddress，根据传入的参数来决定调用哪一个
+// toAddress含义：把三维索引转换为一个一维数字，用于buffer_进行查找
 inline int GridMap::toAddress(const Eigen::Vector3i& id) {
+  // 返回一维索引
   return getLocalIndex(id(0), 0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2) +
          getLocalIndex(id(1), 1) * mp_.map_voxel_num_(2) + getLocalIndex(id(2), 2);
 }
@@ -302,12 +305,14 @@ inline int GridMap::toAddress(int& x, int& y, int& z) {
          getLocalIndex(y, 1) * mp_.map_voxel_num_(2) + getLocalIndex(z, 2);
 }
 
+// 全局索引转换为局部滑动窗口的索引，dim是维度
 inline int GridMap::getLocalIndex(int id, int dim) const {
   int local_id = id % mp_.map_voxel_num_(dim);
   if (local_id < 0) local_id += mp_.map_voxel_num_(dim);
   return local_id;
 }
 
+// 局部索引
 inline int GridMap::toAddressLocal(const Eigen::Vector3i& id_l) const {
   return id_l(0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2) + id_l(1) * mp_.map_voxel_num_(2) + id_l(2);
 }
@@ -316,6 +321,7 @@ inline int GridMap::toAddressLocal(int x, int y, int z) const {
   return x * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2) + y * mp_.map_voxel_num_(2) + z;
 }
 
+// 对传进来的索引压缩到滑动地图范围中
 inline void GridMap::boundIndex(Eigen::Vector3i& id) {
   Eigen::Vector3i id1;
   id1(0) = max(min(id(0), mp_.map_bound_max_idx_(0)), mp_.map_bound_min_idx_(0));
@@ -324,9 +330,11 @@ inline void GridMap::boundIndex(Eigen::Vector3i& id) {
   id = id1;
 }
 
+// isUnknown这个函数也是根据传参变换
 inline bool GridMap::isUnknown(const Eigen::Vector3i& id) {
   Eigen::Vector3i id1 = id;
   boundIndex(id1);
+  // 比空闲的占据值还小，表示这个体素是Unknown
   return md_.occupancy_buffer_[toAddress(id1)] < mp_.clamp_min_log_ - 1e-3;
 }
 
@@ -336,6 +344,7 @@ inline bool GridMap::isUnknown(const Eigen::Vector3d& pos) {
   return isUnknown(idc);
 }
 
+// 检查这个体素是不是空闲的
 inline bool GridMap::isKnownFree(const Eigen::Vector3i& id) {
   Eigen::Vector3i id1 = id;
   boundIndex(id1);
@@ -346,6 +355,7 @@ inline bool GridMap::isKnownFree(const Eigen::Vector3i& id) {
   return md_.occupancy_buffer_[adr] >= mp_.clamp_min_log_ && md_.occupancy_buffer_inflate_[adr] == 0;
 }
 
+// 检查这个体素是不是被占据的
 inline bool GridMap::isKnownOccupied(const Eigen::Vector3i& id) {
   Eigen::Vector3i id1 = id;
   boundIndex(id1);
@@ -354,6 +364,7 @@ inline bool GridMap::isKnownOccupied(const Eigen::Vector3i& id) {
   return md_.occupancy_buffer_inflate_[adr] == 1;
 }
 
+// 设置膨胀
 inline void GridMap::setOccupied(Eigen::Vector3d pos) {
   if (!isInMap(pos)) return;
 
@@ -363,6 +374,7 @@ inline void GridMap::setOccupied(Eigen::Vector3d pos) {
   applyOccupancyUpdate(id, mp_.clamp_max_log_);
 }
 
+// 把指定位置进行膨胀
 inline void GridMap::setOccupancy(Eigen::Vector3d pos, double occ) {
   if (occ != 1 && occ != 0) {
     cout << "occ value error!" << endl;
@@ -377,6 +389,7 @@ inline void GridMap::setOccupancy(Eigen::Vector3d pos, double occ) {
   applyOccupancyUpdate(id, occ > 0.5 ? mp_.clamp_max_log_ : mp_.clamp_min_log_);
 }
 
+// 返回这个位置是不是膨胀
 inline int GridMap::getOccupancy(Eigen::Vector3d pos) {
   if (!isInMap(pos)) return -1;
 
@@ -386,18 +399,23 @@ inline int GridMap::getOccupancy(Eigen::Vector3d pos) {
   return md_.occupancy_buffer_[toAddress(id)] > mp_.min_occupancy_log_ ? 1 : 0;
 }
 
+// 查找膨胀
 inline int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw) {
   // offset≈0（全向哨兵）时前后采样点重合，查询与 yaw 无关：
   // 包络是半径 double_cylinder_radius_ + safety_margin_ 的单个竖直圆柱，
   // 对任意机身朝向都是保守覆盖。offset>0 时保留原双圆柱（胶囊）语义。
+  // 现在offset=0，进入这个if分支
   if (std::abs(mp_.double_cylinder_offset_) < 1e-9) {
     return getInflateOccupancyFromBuffer(pos, md_.occupancy_buffer_inflate_);
   }
 
+  // 现在heading没有用了
   Eigen::Vector3d heading(std::cos(yaw), std::sin(yaw), 0.0);
+  // 现在double_cylinder_offset_设置为0了，front和rear没有区别了
   Eigen::Vector3d front = pos + mp_.double_cylinder_offset_ * heading;
   Eigen::Vector3d rear = pos - mp_.double_cylinder_offset_ * heading;
 
+  // 从Buffer找
   int front_occ = getInflateOccupancyFromBuffer(front, md_.occupancy_buffer_inflate_);
   if (front_occ != 0) return front_occ;
 
@@ -405,11 +423,14 @@ inline int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw) {
 }
 
 inline int GridMap::getInflateOccupancyFromBuffer(Eigen::Vector3d pos, const std::vector<char>& buffer) {
+  // 先检查这个位置是不是在滑动地图内
   if (!isInMap(pos)) return -1;
 
   Eigen::Vector3i id;
+  // 把位置转为索引
   posToIndex(pos, id);
 
+  // 
   return int(buffer[toAddress(id)]);
 }
 
@@ -420,7 +441,9 @@ inline int GridMap::getOccupancy(Eigen::Vector3i id) {
   return md_.occupancy_buffer_[toAddress(id)] > mp_.min_occupancy_log_ ? 1 : 0;
 }
 
+// 两种isInMap，根据传参来变化
 inline bool GridMap::isInMap(const Eigen::Vector3d& pos) {
+  // 位置索引增加了0.0001的容错
   if (pos(0) < mp_.map_min_boundary_(0) + 1e-4 || pos(1) < mp_.map_min_boundary_(1) + 1e-4 ||
       pos(2) < mp_.map_min_boundary_(2) + 1e-4) {
     // cout << "less than min range!" << endl;
@@ -434,6 +457,8 @@ inline bool GridMap::isInMap(const Eigen::Vector3d& pos) {
 }
 
 inline bool GridMap::isInMap(const Eigen::Vector3i& idx) {
+  // mp_管理局部滑动地图最小和最大的索引
+  // 如果任意索引超过地图最小最大，则返回false
   if (idx(0) < mp_.map_bound_min_idx_(0) || idx(1) < mp_.map_bound_min_idx_(1) ||
       idx(2) < mp_.map_bound_min_idx_(2)) {
     return false;
@@ -445,10 +470,12 @@ inline bool GridMap::isInMap(const Eigen::Vector3i& idx) {
   return true;
 }
 
+// 位置变成整数索引
 inline void GridMap::posToIndex(const Eigen::Vector3d& pos, Eigen::Vector3i& id) {
   for (int i = 0; i < 3; ++i) id(i) = floor(pos(i) * mp_.resolution_inv_);
 }
 
+// 整数索引变成位置
 inline void GridMap::indexToPos(const Eigen::Vector3i& id, Eigen::Vector3d& pos) {
   for (int i = 0; i < 3; ++i) pos(i) = (id(i) + 0.5) * mp_.resolution_;
 }

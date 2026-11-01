@@ -162,7 +162,8 @@ void GridMap::initMap(rclcpp::Node *node)
   sliding_map_frame_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
       "body_pose", rclcpp::SensorDataQoS(),
       std::bind(&GridMap::slidingMapFrameCallback, this, std::placeholders::_1));
-
+  
+  // 地图清理是定时进行的，20Hz，可以试试开大一些
   occ_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                         std::bind(&GridMap::updateOccupancyCallback, this));
   vis_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
@@ -262,6 +263,7 @@ void GridMap::resetAllMapData()
   std::swap(md_.cache_voxel_, empty);
 }
 
+// 一维索引转为全局三维位置坐标
 void GridMap::hashIdToGlobalIndex(int addr, Eigen::Vector3i& id_g) const
 {
   Eigen::Vector3i id_l;
@@ -280,6 +282,7 @@ void GridMap::hashIdToGlobalIndex(int addr, Eigen::Vector3i& id_g) const
   }
 }
 
+// 第三层
 void GridMap::updateInflationLayer(const Eigen::Vector3i& id, int delta,
                                    const vector<Eigen::Vector3i>& offsets,
                                    std::vector<int>& cnt_buffer,
@@ -292,33 +295,43 @@ void GridMap::updateInflationLayer(const Eigen::Vector3i& id, int delta,
     if (!isInMap(inf_id))
       continue;
 
+    // 找到这个offsets id的对应的一维索引 
     const int addr = toAddress(inf_id);
     if (ignore_mask && (*ignore_mask)[addr])
       continue;
 
+    // 记录这个体素被多少个原始障碍占据
     cnt_buffer[addr] += delta;
     if (cnt_buffer[addr] < 0)
       cnt_buffer[addr] = 0;
+    // 真正用于膨胀查询的buffer_
     flag_buffer[addr] = cnt_buffer[addr] > 0 ? 1 : 0;
   }
 }
 
+// 第二层
 void GridMap::updateInflation(const Eigen::Vector3i& id, int delta, const std::vector<char>* ignore_mask)
 {
   updateInflationLayer(id, delta, md_.inflate_offsets_, md_.occupancy_buffer_inflate_cnt_,
                        md_.occupancy_buffer_inflate_, ignore_mask);
 }
 
+// 第一层
 void GridMap::applyOccupancyUpdate(const Eigen::Vector3i& id, double new_log_odds)
 {
   if (!isInMap(id))
     return;
 
+  // 转换到一维索引
   const int addr = toAddress(id);
+  // 先检查之前是否占据
   const bool was_occ = md_.occupancy_buffer_[addr] > mp_.min_occupancy_log_;
+  // 检查更新的值是否大于最小占用
   const bool now_occ = new_log_odds > mp_.min_occupancy_log_;
 
+  // 更新这个体素的占用概率
   md_.occupancy_buffer_[addr] = new_log_odds;
+  // 如果之前是障碍，现在不是了或者之前不是障碍，现在是了，均进入updateInflation()
   if (was_occ != now_occ)
     updateInflation(id, now_occ ? 1 : -1);
 }
@@ -345,17 +358,23 @@ void GridMap::resetCellByAddressForSliding(int addr, const std::vector<char>& cl
     updateInflation(id_g, -1, &clear_mask);
 }
 
+// 更新滑动地图
 void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
 {
+  // 选择是否开启滑动？
   if (!mp_.map_sliding_en_)
     return;
 
+  // center在raycast中传递的是md_.ray_pos_
   Eigen::Vector3i new_origin_idx;
   posToIndex(center, new_origin_idx);
+  // 获得滑动地图的三维移动量
   const Eigen::Vector3i shift_num = new_origin_idx - mp_.map_origin_idx_;
+  // 判断是否到达更新滑动地图的阈值
   if (shift_num.cwiseAbs().maxCoeff() < mp_.map_sliding_thresh_vox_)
     return;
 
+  // 某个方向完全的位移超过这个方向的最大体素数量，则完全清除滑动地图，重开
   if ((shift_num.cwiseAbs().array() >= mp_.map_voxel_num_.array()).any())
   {
     resetAllMapData();
@@ -371,6 +390,7 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
   std::vector<int> clear_addrs;
   clear_addrs.reserve(buffer_size / 8);
 
+  // 匿名函数，用来防止某个体素的索引被重复添加
   auto add_clear_addr = [&](const Eigen::Vector3i& id_l) {
     const int addr = toAddressLocal(id_l);
     if (!clear_mask[addr])
@@ -380,6 +400,7 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
     }
   };
 
+  // 记录所有要被清除的体素的一维索引
   for (int dim = 0; dim < 3; ++dim)
   {
     const int shift = shift_num(dim);
@@ -424,9 +445,11 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
     }
   }
 
+  // 对要滑动出去的体素做膨胀清除
   for (int addr : clear_addrs)
     resetCellByAddressForSliding(addr, clear_mask);
 
+  // 把这些体素对应的一维索引的数据清空
   for (int addr : clear_addrs)
   {
     md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
@@ -472,14 +495,18 @@ void GridMap::resetBuffer(Eigen::Vector3d min_pos, Eigen::Vector3d max_pos)
 
 int GridMap::setCacheOccupancy(Eigen::Vector3d pos, int occ)
 {
+  // 传入检查，其实不太用得到
   if (occ != 1 && occ != 0)
     return INVALID_IDX;
 
+  // 转换为体素三维索引
   Eigen::Vector3i id;
   posToIndex(pos, id);
+  // 这个检查其实也不太会被触发
   if (!isInMap(id))
     return INVALID_IDX;
 
+  // 转换为一维索引
   int idx_ctns = toAddress(id);
 
   md_.count_hit_and_miss_[idx_ctns] += 1;
@@ -569,6 +596,7 @@ void GridMap::raycastProcess()
   if (md_.proj_points_cnt == 0)
     return;
 
+  // 根据这一次的雷达位置更新滑动地图
   updateSlidingMap(md_.ray_pos_);
 
   md_.raycast_num_ += 1;
@@ -589,19 +617,24 @@ void GridMap::raycastProcess()
   Eigen::Vector3d half = Eigen::Vector3d(0.5, 0.5, 0.5);
   Eigen::Vector3d ray_pt, pt_w;
 
+  // 逐个处理每一个点云点
   for (int i = 0; i < md_.proj_points_cnt; ++i)
   {
     pt_w = md_.proj_points_[i];
 
     // set flag for projected point
 
+    // 如果当前点云点不在滑动地图内
     if (!isInMap(pt_w))
     {
+      // pt_w变成雷达到点云这条射线上在滑动地图内的最靠近地图边界的点
       pt_w = closetPointInMap(pt_w, md_.ray_pos_);
 
+      // 第二层检查，如果超过设置的最大射线长度
       length = (pt_w - md_.ray_pos_).norm();
       if (length > mp_.max_ray_length_)
       {
+        // 选取不超过射线长度的点
         pt_w = (pt_w - md_.ray_pos_) / length * mp_.max_ray_length_ + md_.ray_pos_;
       }
       vox_idx = setCacheOccupancy(pt_w, 0);
@@ -621,6 +654,7 @@ void GridMap::raycastProcess()
       }
     }
 
+    // 统计这一次雷达的扫描范围区间
     max_x = max(max_x, pt_w(0));
     max_y = max(max_y, pt_w(1));
     max_z = max(max_z, pt_w(2));
@@ -633,6 +667,7 @@ void GridMap::raycastProcess()
 
     if (vox_idx != INVALID_IDX)
     {
+      // 避免两条射线处理到同一个体素，重复处理
       if (md_.flag_rayend_[vox_idx] == md_.raycast_num_)
       {
         continue;
@@ -645,8 +680,10 @@ void GridMap::raycastProcess()
 
     raycaster.setInput(pt_w / mp_.resolution_, md_.ray_pos_ / mp_.resolution_);
 
+    // step()
     while (raycaster.step(ray_pt))
     {
+      // 设置
       Eigen::Vector3d tmp = (ray_pt + half) * mp_.resolution_;
       length = (tmp - md_.ray_pos_).norm();
 
@@ -692,9 +729,10 @@ void GridMap::raycastProcess()
 
   // std::cout << "cache all: " << md_.cache_voxel_.size() << std::endl;
 
+  // 
   while (!md_.cache_voxel_.empty())
   {
-
+    // 
     Eigen::Vector3i idx = md_.cache_voxel_.front();
     int idx_ctns = toAddress(idx);
     md_.cache_voxel_.pop();
@@ -858,6 +896,7 @@ void GridMap::depthPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr &i
   }
 }
 
+// 这个是订阅的odom位置
 void GridMap::sensorPoseCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &pose_msg)
 {
   if (mp_.sensor_type_ != "lidar")
@@ -871,6 +910,7 @@ void GridMap::sensorPoseCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &
   ray_q.normalize();
 
   Eigen::Vector3d ray_pos(sensor_pose.position.x, sensor_pose.position.y, sensor_pose.position.z);
+  // 如果需要外参变换
   if (mp_.need_extrinsic_)
   {
     const Eigen::Matrix3d pose_r = ray_q.toRotationMatrix();
