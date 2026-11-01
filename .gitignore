@@ -3,6 +3,7 @@ build/
 install/
 log/
 .ros_test/
+docs/
 
 # 编辑器/系统
 *.swp
