@@ -58,6 +58,7 @@ public:
     // 也不把 wz 偷塞进 linear.z —— 只是把 angular.z 置零。
     yaw_candidate_enabled_ = declare_parameter<bool>("yaw_candidate_enabled", true);
 
+    // 三个对yaml取值的判断
     if (yaw_mode_ != "hold" && yaw_mode_ != "align" && yaw_mode_ != "spin")
       throw std::runtime_error("yaw_mode must be 'hold', 'align' or 'spin'");
     if (odom_timeout_ <= 0.0)
@@ -84,6 +85,8 @@ public:
     cmd_timer_ = create_wall_timer(std::chrono::milliseconds(10),
                                    std::bind(&ClosedLoopController::cmdCallback, this));
     last_update_time_ = now();
+
+    // 配置信息输出
     RCLCPP_INFO(get_logger(),
                 "Omnidirectional closed-loop tracker ready: yaw_mode=%s, "
                 "vx=%.2f, vy=%.2f, wz=%.2f, odom_timeout=%.2fs, "
@@ -97,6 +100,7 @@ public:
   }
 
 private:
+  // 角度归一化
   static double normalizeAngle(double angle)
   {
     while (angle > M_PI) angle -= 2.0 * M_PI;
@@ -104,12 +108,14 @@ private:
     return angle;
   }
 
+  // 功能函数
   static Eigen::Vector2d clampNorm(const Eigen::Vector2d &value, double max_norm)
   {
     const double norm = value.norm();
     return (norm <= max_norm || norm < 1e-6) ? value : value / norm * max_norm;
   }
 
+  // 功能函数
   double estimateDesiredYaw(double t_cur, const Eigen::Vector3d &pos_des) const
   {
     const double t_look = std::min(traj_duration_, t_cur + time_forward_);
@@ -120,6 +126,7 @@ private:
         ? odom_yaw_ : std::atan2(direction.y(), direction.x());
   }
 
+  // 功能函数
   void publishStop(double yaw_rate = 0.0)
   {
     geometry_msgs::msg::Twist cmd;
@@ -127,6 +134,7 @@ private:
     cmd_vel_pub_->publish(cmd);
   }
 
+  // 功能函数
   void publishExecutionFrozen(bool frozen)
   {
     std_msgs::msg::Bool msg;
@@ -134,6 +142,7 @@ private:
     execution_frozen_pub_->publish(msg);
   }
 
+  // 功能函数
   void clearTrajectory(const std::string &reason)
   {
     if (receive_traj_)
@@ -144,6 +153,7 @@ private:
     exec_time_ = 0.0;
   }
 
+  // 
   void taskActiveCallback(const scan_planner_msgs::msg::TaskAuthorization::ConstSharedPtr msg)
   {
     if (msg->task_id > last_task_id_)
@@ -258,6 +268,7 @@ private:
       return;
     }
 
+    // 保存位置，速度，加速度的曲线样条
     traj_ = {position, position.getDerivative()};
     traj_.push_back(traj_[1].getDerivative());
     traj_duration_ = duration;

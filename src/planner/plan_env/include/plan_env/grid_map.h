@@ -86,6 +86,11 @@ struct MappingParameters {
       min_occupancy_log_;                   // logit of occupancy probability
   double min_ray_length_, max_ray_length_;  // range of doing raycasting
 
+  /* temporal forgetting: a voxel that has not been hit by a real point-cloud
+   * endpoint for voxel_timeout_ seconds is cleared back to known free.
+   * In seconds; <= 0 disables the feature (original behaviour). */
+  double voxel_timeout_;
+
   /* visualization and computation time display */
   double vis_height_, ground_height_;
   bool show_occ_time_;
@@ -111,6 +116,9 @@ struct MappingData {
   // main map data, occupancy of each voxel and Euclidean distance
 
   std::vector<double> occupancy_buffer_;
+  // 每个体素最后一次被真实点云端点命中的时间（秒），与 occupancy_buffer_ 使用相同物理地址。
+  // 初值 -1.0 表示没有命中记录；只有 >0 表示该地址曾命中且尚未超时清除。
+  std::vector<double> last_hit_time_;
   std::vector<char> occupancy_buffer_inflate_;
   std::vector<int> occupancy_buffer_inflate_cnt_;
   vector<Eigen::Vector3i> inflate_offsets_;
@@ -232,6 +240,8 @@ private:
   // main update process
   void projectDepthImage();
   void raycastProcess();
+  // 清除超过 voxel_timeout_ 未再被命中的体素（沿用它自己的膨胀撤销逻辑）
+  void decayOccupancy(double now);
 
   inline void inflatePoint(const Eigen::Vector3i& pt, int inf_step_xy, int inf_step_z_up, int inf_step_z_down, vector<Eigen::Vector3i>& pts);
   inline int getInflateOccupancyFromBuffer(Eigen::Vector3d pos, const std::vector<char>& buffer);

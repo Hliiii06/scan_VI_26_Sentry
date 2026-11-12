@@ -54,6 +54,8 @@ void GridMap::initMap(rclcpp::Node *node)
   load_parameter(node_, "grid_map.p_max", mp_.p_max_, -1.0);
   load_parameter(node_, "grid_map.p_occ", mp_.p_occ_, -1.0);
   load_parameter(node_, "grid_map.max_ray_length", mp_.max_ray_length_, -0.1);
+  // 体素最后命中后保留时间，秒；<=0 关闭。默认 0.0 保持原有行为。
+  load_parameter(node_, "grid_map.voxel_timeout", mp_.voxel_timeout_, 0.0);
 
   load_parameter(node_, "grid_map.vis_height", mp_.vis_height_, 0.3);
   load_parameter(node_, "grid_map.show_occ_time", mp_.show_occ_time_, false);
@@ -120,6 +122,8 @@ void GridMap::initMap(rclcpp::Node *node)
   int buffer_size = mp_.map_voxel_num_(0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2);
 
   md_.occupancy_buffer_ = vector<double>(buffer_size, mp_.clamp_min_log_ - mp_.unknown_flag_);
+  // 与占据数组等长、同物理地址；-1.0 表示没有命中记录。
+  md_.last_hit_time_ = vector<double>(buffer_size, -1.0);
   md_.occupancy_buffer_inflate_ = vector<char>(buffer_size, 0);
   md_.occupancy_buffer_inflate_cnt_ = vector<int>(buffer_size, 0);
   rebuildInflationOffsets();
@@ -253,6 +257,7 @@ void GridMap::rebuildInflationOffsets()
 void GridMap::resetAllMapData()
 {
   std::fill(md_.occupancy_buffer_.begin(), md_.occupancy_buffer_.end(), mp_.clamp_min_log_ - mp_.unknown_flag_);
+  std::fill(md_.last_hit_time_.begin(), md_.last_hit_time_.end(), -1.0);
   std::fill(md_.occupancy_buffer_inflate_.begin(), md_.occupancy_buffer_inflate_.end(), 0);
   std::fill(md_.occupancy_buffer_inflate_cnt_.begin(), md_.occupancy_buffer_inflate_cnt_.end(), 0);
   std::fill(md_.count_hit_and_miss_.begin(), md_.count_hit_and_miss_.end(), 0);
@@ -336,6 +341,29 @@ void GridMap::applyOccupancyUpdate(const Eigen::Vector3i& id, double new_log_odd
     updateInflation(id, now_occ ? 1 : -1);
 }
 
+// 超时遗忘：最后一次被真实端点命中后，超过 voxel_timeout_ 仍未再命中的体素，
+// 将占据值清除为已知空闲( clamp_min_log_ )，并同时撤销它自己的膨胀贡献。
+// 只扫描固定地图数组，不引入活动集合/时间堆/额外线程（第一版实现）。
+void GridMap::decayOccupancy(double now)
+{
+  if (mp_.voxel_timeout_ <= 0.0)
+    return;
+
+  for (size_t addr = 0; addr < md_.last_hit_time_.size(); ++addr)
+  {
+    const double last_hit = md_.last_hit_time_[addr];
+    if (last_hit < 0.0 || now - last_hit < mp_.voxel_timeout_)
+      continue;
+
+    // 滑动地图的地址映射不是普通 x/y/z 展开，必须转换回当前全局索引。
+    Eigen::Vector3i id;
+    hashIdToGlobalIndex(static_cast<int>(addr), id);
+    // 通过 applyOccupancyUpdate 撤销占据，保留相邻障碍的重叠膨胀。
+    applyOccupancyUpdate(id, mp_.clamp_min_log_);
+    md_.last_hit_time_[addr] = -1.0;
+  }
+}
+
 void GridMap::resetCellByAddress(int addr)
 {
   Eigen::Vector3i id_g;
@@ -344,6 +372,7 @@ void GridMap::resetCellByAddress(int addr)
     updateInflation(id_g, -1);
 
   md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
+  md_.last_hit_time_[addr] = -1.0;
   md_.count_hit_[addr] = 0;
   md_.count_hit_and_miss_[addr] = 0;
   md_.flag_rayend_[addr] = -1;
@@ -453,6 +482,7 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
   for (int addr : clear_addrs)
   {
     md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
+    md_.last_hit_time_[addr] = -1.0;
     md_.occupancy_buffer_inflate_cnt_[addr] = 0;
     md_.occupancy_buffer_inflate_[addr] = 0;
     md_.count_hit_[addr] = 0;
@@ -596,6 +626,9 @@ void GridMap::raycastProcess()
   if (md_.proj_points_cnt == 0)
     return;
 
+  // 本轮点云融合使用的时间（秒），整轮复用；记录和过期判断使用同一时钟。
+  const double now = node_->now().seconds();
+
   // 根据这一次的雷达位置更新滑动地图
   updateSlidingMap(md_.ray_pos_);
 
@@ -651,6 +684,11 @@ void GridMap::raycastProcess()
       else
       {
         vox_idx = setCacheOccupancy(pt_w, 1);
+
+        // 只有地图内、未被最大射线距离截断的真实端点才刷新寿命。
+        // 同一轮后续射线去重不影响这里：刷新发生在去重判断之前。
+        if (vox_idx != INVALID_IDX)
+          md_.last_hit_time_[vox_idx] = now;
       }
     }
 
@@ -804,33 +842,37 @@ void GridMap::visCallback()
 
 void GridMap::updateOccupancyCallback()
 {
-  if (!md_.occ_need_update_)
-    return;
-
   /* update occupancy */
-  // ros::Time t1, t2, t3, t4;
-  // t1 = ros::Time::now();
+  // 先融合新观测，再处理过期：持续被观测的障碍会先刷新寿命，不会在本周期被误删。
+  if (md_.occ_need_update_)
+  {
+    // ros::Time t1, t2, t3, t4;
+    // t1 = ros::Time::now();
 
-  if (!md_.use_cloud_update_)
-    projectDepthImage();
-  // t2 = ros::Time::now();
-  raycastProcess();
-  // t3 = ros::Time::now();
+    if (!md_.use_cloud_update_)
+      projectDepthImage();
+    // t2 = ros::Time::now();
+    raycastProcess();
+    // t3 = ros::Time::now();
 
-  // t4 = ros::Time::now();
+    // t4 = ros::Time::now();
 
-  // cout << setprecision(7);
-  // cout << "t2=" << (t2-t1).toSec() << " t3=" << (t3-t2).toSec() << " t4=" << (t4-t3).toSec() << endl;;
+    // cout << setprecision(7);
+    // cout << "t2=" << (t2-t1).toSec() << " t3=" << (t3-t2).toSec() << " t4=" << (t4-t3).toSec() << endl;;
 
-  // md_.fuse_time_ += (t2 - t1).toSec();
-  // md_.max_fuse_time_ = max(md_.max_fuse_time_, (t2 - t1).toSec());
+    // md_.fuse_time_ += (t2 - t1).toSec();
+    // md_.max_fuse_time_ = max(md_.max_fuse_time_, (t2 - t1).toSec());
 
-  // if (mp_.show_occ_time_)
-  //   ROS_WARN("Fusion: cur t = %lf, avg t = %lf, max t = %lf", (t2 - t1).toSec(),
-  //            md_.fuse_time_ / md_.update_num_, md_.max_fuse_time_);
+    // if (mp_.show_occ_time_)
+    //   ROS_WARN("Fusion: cur t = %lf, avg t = %lf, max t = %lf", (t2 - t1).toSec(),
+    //            md_.fuse_time_ / md_.update_num_, md_.max_fuse_time_);
 
-  md_.occ_need_update_ = false;
-  md_.use_cloud_update_ = false;
+    md_.occ_need_update_ = false;
+    md_.use_cloud_update_ = false;
+  }
+
+  // 无新点云时仍进行过期扫描；不新增 timer，删除延迟约一个现有定时周期。
+  decayOccupancy(node_->now().seconds());
 }
 
 void GridMap::depthPoseCallback(const sensor_msgs::msg::Image::ConstSharedPtr &img,
