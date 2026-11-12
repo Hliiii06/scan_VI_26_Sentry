@@ -42,6 +42,7 @@ class ReferencePathPublisher : public rclcpp::Node {
 
  private:
   void try_publish() {
+    // 先判断当前是否有有效odom位置以及延迟是否在容忍范围内
     if (!odom_seen_ || (now_s() - start_s_) < publish_delay_sec_) {
       return;
     }

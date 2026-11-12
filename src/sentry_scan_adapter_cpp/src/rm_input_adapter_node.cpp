@@ -7,8 +7,7 @@
 //
 // 关键语义（与 Python 版逐条对应，均已在合成场景里验证过）：
 //   1) 里程计若已在规划系（header.frame_id == planning_frame）→ 直接用消息位姿，
-//      child_frame_id 与 body_frame 的差异用**静态** TF 修正（实车 TfTransformer 先发 odom
-//      后广播同 stamp 的动态 TF，按消息时刻查会拿到上一周期样本而被拒）；
+//      child_frame_id 必须与 body_frame 配置一致，否则报错并拒绝该帧；
 //   2) 速度源 frame（实车是 world）没有 TF 且未声明 alias → 线/角速度置零并给出原因（不算不健康）；
 //   3) 每条通道都做：时间戳（未来容差、倒退、来源年龄、接收年龄）、有限性、参考点/配对检查；
 //   4) 健康 = 所有通道都有有效样本；不健康时发 planning/reset，恢复后不自动续跑旧任务。
@@ -299,6 +298,15 @@ class RmInputAdapter : public rclcpp::Node {
   void on_odom(const nav_msgs::msg::Odometry::SharedPtr msg) {
     Channel &channel = channels_["odom"];
     channel.count++;
+    if (msg->child_frame_id != body_frame_) {
+      RCLCPP_ERROR(get_logger(),
+                   "Child frame mismatch: %s child_frame_id='%s', configured body_frame='%s'. "
+                   "Please check the child_frame_id of /Odometry_transformed and the "
+                   "body_frame configuration in YAML. Rejecting this odometry sample.",
+                   odom_topic_.c_str(), msg->child_frame_id.c_str(), body_frame_.c_str());
+      reject(channel, "child_frame_id does not match configured body_frame");
+      return;
+    }
     const double recv = now_s();
     const double stamp = stamp_s(msg->header);
     if (!accept_stamp(channel, stamp, recv)) {
@@ -310,29 +318,12 @@ class RmInputAdapter : public rclcpp::Node {
       return;
     }
 
-    geometry_msgs::msg::Pose body_pose;
     if (odom_in_planning_frame_ && msg->header.frame_id == planning_frame_) {
-      body_pose = pose_in;
-      const std::string child =
-          msg->child_frame_id.empty() ? body_frame_ : msg->child_frame_id;
-      if (child != body_frame_) {
-        // 同一机体的不同参考点：用静态 TF（TimePointZero，与发布顺序无关）修正
-        auto offset = lookup(body_frame_, child, 0.0, false, false);
-        if (offset) {
-          geometry_msgs::msg::Pose out;
-          tf2::doTransform(body_pose, out, offset.value());
-          body_pose = out;
-        } else {
-          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-                               "static %s<-%s unavailable; using the message pose as-is",
-                               body_frame_.c_str(), child.c_str());
-        }
-      }
       channel.last_valid = recv;
       channel.last_receive = recv;
       channel.last_frame = planning_frame_;
       channel.error.clear();
-      emit_body_pose(body_pose, stamp, "message");
+      emit_body_pose(pose_in, stamp, "message");
       return;
     }
 
