@@ -146,6 +146,43 @@ ros2 topic info -v /cmd_vel
 - **RM odom**：真实机体位姿（箭头）
 - 2D Goal Pose 已指向 `/sentry_scan/task/goal_in`（**不会**触发 Nav2）
 
+### Mode 1：RViz 目标与终端三维目标
+
+使用原来的启动命令，保持 `navi_mode:=1` 即可同时使用两个入口，无需切换参数：
+
+| 输入 | 话题（`geometry_msgs/msg/PoseStamped`） | 目标高度 |
+|---|---|---|
+| RViz 2D Goal Pose | `/sentry_scan/task/goal_in` | 沿用初始 `body_pose.z`，保留原有行为 |
+| 终端三维目标 | `/sentry_scan/task/goal_3d_in` | 使用坐标转换后的完整 xyz，z 为机体参考中心的坐标 |
+
+两个入口都先经过 `task_adapter` 的时间戳检查与 TF 转换，随后分别送到
+`/sentry_scan/goal` 和 `/sentry_scan/goal_3d`。请在收到初始 `body_pose` 后发布；
+每次有效目标会更新当前任务，两个入口可以交替使用。
+
+例如发送 `odom` 系下 `(2.0, 1.0, 0.8)`，单位为米：
+
+```bash
+source ~/scan_VI_26_Sentry/install/setup.bash
+ros2 topic pub --once /sentry_scan/task/goal_3d_in geometry_msgs/msg/PoseStamped \
+  "{header: {stamp: now, frame_id: odom},
+    pose: {position: {x: 2.0, y: 1.0, z: 0.8}, orientation: {w: 1.0}}}"
+```
+
+`stamp: now` 必须保留；空坐标系、无 TF 的坐标系、过期时间戳及非有限坐标会被拒绝。
+若启动时修改了 `planning_frame`，请使用对应坐标系的坐标与 `frame_id`，
+也可以填写有有效 TF 的其他坐标系。三维入口允许负 z，但仍受地图边界和碰撞检查约束；
+目标被占据时，规划器可能回退到全局轨迹上的可行点，并打印 `Target ... is occupied`。
+
+可在 RViz 查看目标 Marker，或在另一个终端查看最终目标坐标：
+
+```bash
+ros2 topic echo /sentry_scan/goal_point --field pose.position
+```
+
+三维目标用于指定规划终点；当前实车跟踪器只输出平面速度与朝向控制，无法主动控制升降。
+本入口不加载地面网格；其他入口若加载地形网格，三维目标不会被 FSM 改高，
+但局部规划仍受其地形跟随规则约束。
+
 ---
 
 ## 5. 实车已确认的事实（现场实测）

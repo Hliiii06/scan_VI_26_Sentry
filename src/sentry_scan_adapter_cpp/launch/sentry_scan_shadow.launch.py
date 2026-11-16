@@ -13,6 +13,7 @@
                                                        └─> cmd_vel_shadow（只记录/显示，不接车）
 
     任务侧：RViz/上层目标 ──> task/goal_in ──> task_adapter ──> goal ──> FSM (Mode 1)
+            终端三维目标 ──> task/goal_3d_in ──> task_adapter ──> goal_3d ──> FSM (Mode 1)
             参考路线发布器 ──> task/path_in ──> task_adapter ──> initial_path ──> FSM (Mode 3)
 
     task_adapter 按消息时间戳把目标/路线从它们的 header.frame_id 转换到规划系；
@@ -181,7 +182,7 @@ def _setup(context):
                     "grid_map.need_extrinsic": False,
                     "grid_map.strict_sensor_pairing": strict_pairing,
                     "grid_map.sensor_pairing_tolerance": pairing_tolerance,
-                    # 影子阶段不加载地面网格：Mode 1 目标高度沿用初始 body_pose z。
+                    # 不加载地面网格：RViz 目标高度沿用初始 body_pose z；三维入口使用消息 z。
                     "grid_map.ground_grid_file": "",
                     "grid_map.body_height": body_height,
                     "grid_map.double_cylinder_radius": robot_radius,
@@ -212,7 +213,7 @@ def _setup(context):
         ),
     ]
 
-    # 影子阶段不加载地面网格，也不预设初始位姿：Mode 1 目标高度沿用初始 body_pose z
+    # 不加载地面网格，也不预设初始位姿：Mode 1 的 RViz 目标高度沿用初始 body_pose z
     # （grid_map.ground_grid_file 为空时的既有语义），真实初始位姿由输入决定。
     if navi_mode == 3:
         nodes.append(Node(

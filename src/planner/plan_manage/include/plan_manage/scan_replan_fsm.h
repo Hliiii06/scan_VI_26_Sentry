@@ -100,7 +100,7 @@ namespace scan_planner
     /* ROS utils */
     rclcpp::Node *node_{nullptr};
     rclcpp::TimerBase::SharedPtr exec_timer_, safety_timer_;
-    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_, goal_3d_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr go2_execution_frozen_sub_;
@@ -140,8 +140,8 @@ namespace scan_planner
     /* ROS functions */
     void execFSMCallback();
     void checkCollisionCallback();
-    void rvizGoalCallback(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg);
-    void waypointCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg);
+    void manualGoalCallback(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg,
+                            bool use_message_height);
     void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg);
     void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
     void go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);

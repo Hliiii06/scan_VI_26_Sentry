@@ -24,6 +24,8 @@ class TaskAdapter : public rclcpp::Node {
     planning_frame_ = declare_parameter<std::string>("planning_frame", "odom");
     goal_in_topic_ = declare_parameter<std::string>("goal_in_topic", "task/goal_in");
     goal_out_topic_ = declare_parameter<std::string>("goal_out_topic", "goal");
+    goal_3d_in_topic_ = declare_parameter<std::string>("goal_3d_in_topic", "task/goal_3d_in");
+    goal_3d_out_topic_ = declare_parameter<std::string>("goal_3d_out_topic", "goal_3d");
     path_in_topic_ = declare_parameter<std::string>("path_in_topic", "task/path_in");
     path_out_topic_ = declare_parameter<std::string>("path_out_topic", "initial_path");
     tf_lookup_timeout_ = declare_parameter<double>("tf_lookup_timeout", 0.0);
@@ -36,18 +38,23 @@ class TaskAdapter : public rclcpp::Node {
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
     goal_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(goal_out_topic_, 1);
+    goal_3d_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(goal_3d_out_topic_, 1);
     auto latch = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
     path_pub_ = create_publisher<nav_msgs::msg::Path>(path_out_topic_, latch);
     goal_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         goal_in_topic_, 1,
-        [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { on_goal(msg); });
+        [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { on_goal(msg, false); });
+    goal_3d_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+        goal_3d_in_topic_, 1,
+        [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { on_goal(msg, true); });
     path_sub_ = create_subscription<nav_msgs::msg::Path>(
         path_in_topic_, 1, [this](nav_msgs::msg::Path::SharedPtr msg) { on_path(msg); });
 
     RCLCPP_WARN(get_logger(),
-                "Task adapter (C++) ready: '%s' -> '%s', '%s' -> '%s'; inputs are transformed "
+                "Task adapter (C++) ready: RViz '%s' -> '%s', 3D '%s' -> '%s', '%s' -> '%s'; inputs are transformed "
                 "into '%s' at their message stamp. Unknown/empty frames are rejected.",
-                goal_in_topic_.c_str(), goal_out_topic_.c_str(), path_in_topic_.c_str(),
+                goal_in_topic_.c_str(), goal_out_topic_.c_str(),
+                goal_3d_in_topic_.c_str(), goal_3d_out_topic_.c_str(), path_in_topic_.c_str(),
                 path_out_topic_.c_str(), planning_frame_.c_str());
   }
 
@@ -139,18 +146,24 @@ class TaskAdapter : public rclcpp::Node {
     return true;
   }
 
-  void on_goal(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
-    if (!stamp_ok("goal", msg->header)) {
+  void on_goal(const geometry_msgs::msg::PoseStamped::SharedPtr msg, bool is_3d) {
+    const std::string what = is_3d ? "3D goal" : "RViz goal";
+    const auto &p = msg->pose.position;
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+      RCLCPP_WARN(get_logger(), "%s rejected: non-finite coordinates", what.c_str());
+      return;
+    }
+    if (!stamp_ok(what, msg->header)) {
       return;
     }
     geometry_msgs::msg::PoseStamped pose = *msg;
     const std::string from = pose.header.frame_id.empty() ? "<empty>" : pose.header.frame_id;
-    if (!transform_pose("goal", pose)) {
+    if (!transform_pose(what, pose)) {
       return;
     }
-    goal_pub_->publish(pose);
-    RCLCPP_WARN(get_logger(), "goal %s (%.3f, %.3f, %.3f) -> %s (%.3f, %.3f, %.3f)",
-                from.c_str(), msg->pose.position.x, msg->pose.position.y, msg->pose.position.z,
+    (is_3d ? goal_3d_pub_ : goal_pub_)->publish(pose);
+    RCLCPP_WARN(get_logger(), "%s %s (%.3f, %.3f, %.3f) -> %s (%.3f, %.3f, %.3f)",
+                what.c_str(), from.c_str(), msg->pose.position.x, msg->pose.position.y, msg->pose.position.z,
                 planning_frame_.c_str(), pose.pose.position.x, pose.pose.position.y,
                 pose.pose.position.z);
   }
@@ -182,11 +195,12 @@ class TaskAdapter : public rclcpp::Node {
   }
 
   std::string planning_frame_, goal_in_topic_, goal_out_topic_, path_in_topic_, path_out_topic_;
+  std::string goal_3d_in_topic_, goal_3d_out_topic_;
   double tf_lookup_timeout_{}, tf_future_tolerance_{}, max_source_age_{}, max_future_stamp_{};
   bool empty_frame_is_planning_{};
-  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_, goal_3d_sub_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
-  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goal_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goal_pub_, goal_3d_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

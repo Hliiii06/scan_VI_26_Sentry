@@ -57,6 +57,8 @@
     planning_frame: odom
     goal_in_topic: task/goal_in      # RViz 2D Goal Pose / 上层目标（任意 frame）
     goal_out_topic: goal             # FSM Mode 1 的输入，已转换到规划系
+    goal_3d_in_topic: task/goal_3d_in # 终端三维目标（PoseStamped，任意已知 frame）
+    goal_3d_out_topic: goal_3d        # FSM Mode 1 三维输入，保留转换后的 xyz
     path_in_topic: task/path_in      # 参考路线输入（任意 frame）
     path_out_topic: initial_path     # FSM Mode 3 的输入，已转换到规划系
     tf_lookup_timeout: 0.0

@@ -41,6 +41,11 @@ install(TARGETS rm_input_adapter task_adapter reference_path_publisher
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_manual_goal_inputs test/test_manual_goal_inputs.py
+    PYTHON_EXECUTABLE /usr/bin/python3
+    TIMEOUT 60
+    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
   # 点云布局反例（缺字段/错类型/截断/大端/行跨度/offset/count）
   ament_add_gtest(test_cloud_layout_logic test/test_cloud_layout_logic.cpp)
   target_include_directories(test_cloud_layout_logic PRIVATE src)

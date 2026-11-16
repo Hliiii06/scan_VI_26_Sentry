@@ -111,9 +111,18 @@ namespace scan_planner
         "self_inflation", rclcpp::QoS(1).reliable().transient_local());
 
     if (navi_mode_ == NAVI_MODE::MANUAL_TARGET)
+    {
       goal_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
           "move_base_simple/goal", 1,
-          std::bind(&SCANReplanFSM::rvizGoalCallback, this, std::placeholders::_1));
+          [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) {
+            manualGoalCallback(msg, false);
+          });
+      goal_3d_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
+          "goal_3d", 1,
+          [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) {
+            manualGoalCallback(msg, true);
+          });
+    }
     else if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
       path_sub_ = node_->create_subscription<nav_msgs::msg::Path>(
           "initial_path", 1, std::bind(&SCANReplanFSM::pathCallback, this, std::placeholders::_1));
@@ -148,33 +157,33 @@ namespace scan_planner
     }
   }
 
-  void SCANReplanFSM::rvizGoalCallback(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg)
+  void SCANReplanFSM::manualGoalCallback(
+      const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg, bool use_message_height)
   {
     if (!msg)
       return;
 
     if (!rviz_height_ready_)
     {
-      RCLCPP_WARN(node_->get_logger(), "Ignore RViz goal before receiving initial body pose");
+      RCLCPP_WARN(node_->get_logger(), "Ignore manual goal before receiving initial body pose");
       return;
     }
 
-    auto path = std::make_shared<nav_msgs::msg::Path>();
-    path->header = msg->header;
-    path->poses.push_back(*msg);
-    waypointCallback(path);
-  }
-
-  void SCANReplanFSM::waypointCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg)
-  {
-    if (!msg || msg->poses.empty())
+    const auto &p = msg->pose.position;
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
     {
-      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                           "Empty waypoint message; ignoring");
+      RCLCPP_WARN(node_->get_logger(), "Ignore manual goal with non-finite coordinates");
       return;
     }
 
-    if (msg->poses[0].pose.position.z < -0.1)
+    // 三维入口必须已转换到规划系；RViz 入口保留既有高度与过滤语义。
+    if (use_message_height && msg->header.frame_id != self_inflation_frame_id_)
+    {
+      RCLCPP_WARN(node_->get_logger(), "Ignore 3D goal in frame '%s'; expected '%s'",
+                  msg->header.frame_id.c_str(), self_inflation_frame_id_.c_str());
+      return;
+    }
+    if (!use_message_height && p.z < -0.1)
       return;
 
     cout << "Triggered!" << endl;
@@ -182,8 +191,8 @@ namespace scan_planner
     init_pt_ = odom_pos_;
 
     bool success = false;
-    end_pt_ << msg->poses[0].pose.position.x, msg->poses[0].pose.position.y, rviz_goal_height_;
-    if (terrain_following_)
+    end_pt_ << p.x, p.y, use_message_height ? p.z : rviz_goal_height_;
+    if (!use_message_height && terrain_following_)
     {
       // 地面机器人不控制 z：目标高度取目标处地面 + 机体高度。
       const double goal_z = ground_map_.heightAt(end_pt_(0), end_pt_(1)) + body_height_;
