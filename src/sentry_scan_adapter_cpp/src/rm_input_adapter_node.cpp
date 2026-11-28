@@ -103,12 +103,17 @@ struct Channel {
 class RmInputAdapter : public rclcpp::Node {
  public:
   RmInputAdapter() : Node("rm_input_adapter") {
+    // 坐标系
     planning_frame_ = declare_parameter<std::string>("planning_frame", "odom");
     body_frame_ = declare_parameter<std::string>("body_frame", "base_link");
     sensor_frame_ = declare_parameter<std::string>("sensor_frame", "lidar_link");
+
+    // 话题
     odom_topic_ = declare_parameter<std::string>("odom_topic", "/Odometry_transformed");
     velocity_topic_ = declare_parameter<std::string>("velocity_topic", "/LIVO2/imu_propagate");
     cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/cloud_registered");
+
+    // 速度
     velocity_frame_ = declare_parameter<std::string>("velocity_frame", "world");
     velocity_frame_alias_ = declare_parameter<std::string>("velocity_frame_alias", "");
     // YAML 里是字符串（与 Python 版一致）：留空 = 不补偿；格式 "x,y,z"
@@ -139,6 +144,7 @@ class RmInputAdapter : public rclcpp::Node {
     channels_["cloud"].name = "cloud";
     channels_["tf"].name = "tf";
 
+    // 订阅者，主要都是传感器话题
     const auto sensor_qos = rclcpp::SensorDataQoS();
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
         odom_topic_, sensor_qos,
@@ -178,6 +184,7 @@ class RmInputAdapter : public rclcpp::Node {
   // ------------------------------------------------------------------ 工具
   double now_s() { return get_clock()->now().seconds(); }
 
+  // yaml文本转换为向量形式的偏置值
   static std::vector<double> parse_offsets(const std::string &text) {
     std::vector<double> out;
     std::string current;
@@ -205,15 +212,18 @@ class RmInputAdapter : public rclcpp::Node {
     return out;
   }
 
+  // 把当前时间戳转换为秒
   static double stamp_s(const std_msgs::msg::Header &header) {
     return static_cast<double>(header.stamp.sec) +
            static_cast<double>(header.stamp.nanosec) * 1e-9;
   }
 
+  // 检查坐标合理性
   static bool finite3(double x, double y, double z) {
     return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
   }
 
+  // 拒绝时进行记录
   void reject(Channel &channel, const std::string &reason) {
     channel.rejected++;
     channel.error = reason;
@@ -221,6 +231,7 @@ class RmInputAdapter : public rclcpp::Node {
                          channel.name.c_str(), reason.c_str());
   }
 
+  // 根据时间戳判断是否接收这一帧的数据
   std::optional<double> accept_stamp(Channel &channel, double stamp, double recv) {
     if (!std::isfinite(stamp) || stamp <= 0.0) {
       reject(channel, "missing/invalid header.stamp");
@@ -230,10 +241,12 @@ class RmInputAdapter : public rclcpp::Node {
       reject(channel, "timestamp is in the future beyond tolerance; not written to history");
       return std::nullopt;
     }
+    // 检查时间戳是否出现回退
     if (channel.has_stamp && stamp < channel.last_stamp - max_stamp_regression_) {
       reject(channel, "timestamp went backwards");
       return std::nullopt;
     }
+    // 检查这一帧的数据是否过时
     if ((recv - stamp) > max_source_age_) {
       reject(channel, "source stamp too old");
       return std::nullopt;
@@ -246,6 +259,7 @@ class RmInputAdapter : public rclcpp::Node {
   std::optional<geometry_msgs::msg::TransformStamped> lookup(
       const std::string &target, const std::string &source, double stamp, bool allow_future,
       bool required = true) {
+    // 延迟设置为0
     geometry_msgs::msg::TransformStamped tf;
     double delay = 0.0;
     try {
@@ -253,15 +267,20 @@ class RmInputAdapter : public rclcpp::Node {
           std::chrono::nanoseconds(static_cast<int64_t>(stamp * 1e9))),
           tf2::durationFromSec(tf_lookup_timeout_));
     } catch (const tf2::TransformException &exc) {
+      // 先判断是否是时间戳到未来
       const std::string message = exc.what();
-      const bool extrapolation = message.find("extrapolation") != std::string::npos ||
-                                 message.find("future") != std::string::npos;
+      const bool extrapolation = message.find("extrapolation") != std::string::npos || message.find("future") != std::string::npos;
+      // 允许时间戳在未来，则查找当前最新的变换
       if (allow_future && extrapolation) {
         try {
           tf = tf_buffer_->lookupTransform(target, source, tf2::TimePointZero,
                                            tf2::durationFromSec(tf_lookup_timeout_));
+          
+          // 记录当前变换的时间戳                                 
           const double latest = stamp_s(tf.header);
+          // 最新TF相对消息时刻的滞后量
           delay = stamp - latest;
+          // 只允许使用不晚于消息时刻、且滞后不超过容差的最新TF
           if (delay < 0.0 || delay > tf_future_tolerance_) {
             if (required) {
               reject(channels_["tf"],

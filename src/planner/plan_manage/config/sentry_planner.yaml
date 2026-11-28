@@ -20,12 +20,12 @@
     fsm.max_replan_fail_count: 1000
 
     grid_map.resolution: 0.05
-    grid_map.sliding_map_size_x: 10.0
-    grid_map.sliding_map_size_y: 10.0
-    grid_map.sliding_map_size_z: 5.0
-    grid_map.local_update_range_x: 5.0
-    grid_map.local_update_range_y: 5.0
-    grid_map.local_update_range_z: 2.5
+    grid_map.sliding_map_size_x: 3.0
+    grid_map.sliding_map_size_y: 3.0
+    grid_map.sliding_map_size_z: 2.0
+    grid_map.local_update_range_x: 3.0
+    grid_map.local_update_range_y: 3.0
+    grid_map.local_update_range_z: 2.0
     grid_map.map_sliding_en: true
     grid_map.map_sliding_thresh: 0.2
 
@@ -40,9 +40,9 @@
 
     # 机体高 0.25 m。轨迹参考面取机体中心 z = 0.125，上下各扩 0.125 m，
     # 于是碰撞查询覆盖完整的 [0, 0.25] 机体高度带（地面已被 map_pub 过滤到 z=0）。
-    grid_map.body_height: 0.125
-    grid_map.obstacles_inflation_z_up: 0.125
-    grid_map.obstacles_inflation_z_down: 0.125
+    grid_map.body_height: 0.15
+    grid_map.obstacles_inflation_z_up: 0.0
+    grid_map.obstacles_inflation_z_down: 0.0
 
     grid_map.frame_id: world
     grid_map.sliding_map_frame_id: sliding_map

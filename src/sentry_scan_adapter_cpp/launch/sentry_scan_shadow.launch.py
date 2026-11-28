@@ -14,7 +14,7 @@
 
     任务侧：RViz/上层目标 ──> task/goal_in ──> task_adapter ──> goal ──> FSM (Mode 1)
             终端三维目标 ──> task/goal_3d_in ──> task_adapter ──> goal_3d ──> FSM (Mode 1)
-            参考路线发布器 ──> task/path_in ──> task_adapter ──> initial_path ──> FSM (Mode 3)
+            全局规划/可选参考路线发布器 ──> task/path_in ──> task_adapter ──> initial_path ──> FSM (Mode 3)
 
     task_adapter 按消息时间戳把目标/路线从它们的 header.frame_id 转换到规划系；
     FSM 本身不做 frame 变换，因此**不能**把 map 下的坐标直接接进 FSM。
@@ -100,10 +100,10 @@ def _setup(context):
     reference_path_file = value("reference_path_file")
     if navi_mode == 2 and (not keypoints_file or not os.path.isfile(keypoints_file)):
         raise RuntimeError("navi_mode=2 requires keypoints_file to reference an existing YAML")
-    if navi_mode == 3 and (not reference_path_file or not os.path.isfile(reference_path_file)):
-        raise RuntimeError("navi_mode=3 requires reference_path_file to reference an existing YAML")
     if navi_mode != 3 and reference_path_file:
         raise RuntimeError("reference_path_file is only valid when navi_mode=3")
+    if reference_path_file and not os.path.isfile(reference_path_file):
+        raise RuntimeError("reference_path_file must reference an existing YAML")
 
     planning_frame = value("planning_frame")
     task_frame = value("task_frame")
@@ -215,7 +215,8 @@ def _setup(context):
 
     # 不加载地面网格，也不预设初始位姿：Mode 1 的 RViz 目标高度沿用初始 body_pose z
     # （grid_map.ground_grid_file 为空时的既有语义），真实初始位姿由输入决定。
-    if navi_mode == 3:
+    # Mode 3 默认消费外部全局 Path；仅显式提供 YAML 时启动内置路线发布器。
+    if navi_mode == 3 and reference_path_file:
         nodes.append(Node(
             package="sentry_scan_adapter_cpp", executable="reference_path_publisher",
             name="reference_path_publisher", namespace=NAMESPACE, output="screen",
@@ -244,10 +245,10 @@ def generate_launch_description():
         DeclareLaunchArgument("keypoints_file", default_value="",
                               description="navi_mode=2 的航点参数 YAML（机体参考中心 XYZ）"),
         DeclareLaunchArgument("reference_path_file", default_value="",
-                              description="navi_mode=3 的参考路线参数 YAML（地面 z）"),
+                              description="navi_mode=3 可选参考路线 YAML（地面 z）；留空仅接收外部 Path"),
         DeclareLaunchArgument("planning_frame", default_value="odom"),
         DeclareLaunchArgument("task_frame", default_value="map"),
-        DeclareLaunchArgument("body_frame", default_value="base_link"),
+        DeclareLaunchArgument("body_frame", default_value="base_footprint"),
         DeclareLaunchArgument("sensor_frame", default_value="lidar_link"),
         DeclareLaunchArgument("velocity_frame", default_value="world"),
         DeclareLaunchArgument("odom_topic", default_value="/Odometry_transformed"),
@@ -264,14 +265,14 @@ def generate_launch_description():
         DeclareLaunchArgument("require_center_velocity", default_value="false",
                               description="true = 没有杆臂补偿时拒绝速度（twist 置零）"),
         DeclareLaunchArgument("cloud_assume_planning_frame", default_value="false"),
-        DeclareLaunchArgument("robot_height", default_value="0.25"),
+        DeclareLaunchArgument("robot_height", default_value="0.15"),
         DeclareLaunchArgument("robot_radius", default_value="0.26"),
         DeclareLaunchArgument("safety_margin", default_value="0.0",
                               description="碰撞包络余量；用户未给出，保持 0，不当作实车阈值"),
         DeclareLaunchArgument("body_height", default_value="",
                               description="机体参考中心相对地面高度；留空 = robot_height/2"),
-        DeclareLaunchArgument("inflation_z_up", default_value="", description="留空 = robot_height/2"),
-        DeclareLaunchArgument("inflation_z_down", default_value="", description="留空 = robot_height/2"),
+        DeclareLaunchArgument("inflation_z_up", default_value="0.0", description="留空 = robot_height/2"),
+        DeclareLaunchArgument("inflation_z_down", default_value="0.0", description="留空 = robot_height/2"),
         DeclareLaunchArgument("strict_sensor_pairing", default_value="true",
                               description="GridMap 要求云与其射线原点按时间戳配对"),
         DeclareLaunchArgument("sensor_pairing_tolerance", default_value="0.02"),
@@ -280,7 +281,7 @@ def generate_launch_description():
         DeclareLaunchArgument("max_map_age", default_value="0.5",
                               description="心跳超过该时间影子输出归零"),
         DeclareLaunchArgument("start_rviz", default_value="false"),
-        DeclareLaunchArgument("controller_cmdvel_topic", default_value="cmd_vel_candidate",
+        DeclareLaunchArgument("controller_cmdvel_topic", default_value="/cmd_vel",
                               description="跟踪器速度输出去向：默认 cmd_vel_candidate（经命令闸门）；"
                                           "设为 /cmd_vel 则**绕过闸门直连底盘**，"
                                           "仅在轮子离地的台架测试中使用，落地必须改回默认"),

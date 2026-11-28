@@ -17,6 +17,7 @@ namespace sentry_scan_adapter_cpp {
 class ReferencePathPublisher : public rclcpp::Node {
  public:
   ReferencePathPublisher() : Node("reference_path_publisher") {
+    // 
     frame_id_ = declare_parameter<std::string>("frame_id", "world");
     waypoints_ = declare_parameter<std::vector<double>>("waypoints", std::vector<double>{});
     publish_delay_sec_ = declare_parameter<double>("publish_delay_sec", 0.5);
@@ -34,6 +35,7 @@ class ReferencePathPublisher : public rclcpp::Node {
                    waypoints_.size());
       return;
     }
+    // 定时重新发布轨迹
     timer_ = create_wall_timer(std::chrono::duration<double>(publish_period_sec_),
                                [this]() { try_publish(); });
     RCLCPP_WARN(get_logger(), "Reference path publisher (C++): %zu waypoints in frame '%s'",
