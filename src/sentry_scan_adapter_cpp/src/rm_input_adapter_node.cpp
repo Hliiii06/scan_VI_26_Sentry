@@ -1,14 +1,14 @@
 // C++ 运行适配层：实车输入（里程计/速度/点云）-> SCAN 规划系话题。
 //
-// 与 Python 影子适配层（sentry_scan_adapter/rm_input_adapter.py）**语义一致**，但：
+// 默认接入 VI_27_Navigation 的 Super-LIO：机器人位姿、IMU 速度、世界系点云。
 //   * 点云用 PCL 读取（`pcl::fromROSMsg`），现场 48 字节 PCL 风格布局、行填充、字段空洞都能读；
 //     不再依赖 tf2_sensor_msgs 的 Python 实现（它会对这种 dtype 报错）；
 //   * 常驻车上运行，无 numpy/rclpy 依赖。
 //
-// 关键语义（与 Python 版逐条对应，均已在合成场景里验证过）：
+// 关键语义：
 //   1) 里程计若已在规划系（header.frame_id == planning_frame）→ 直接用消息位姿，
 //      child_frame_id 必须与 body_frame 配置一致，否则报错并拒绝该帧；
-//   2) 速度源 frame（实车是 world）没有 TF 且未声明 alias → 线/角速度置零并给出原因（不算不健康）；
+//   2) Super-LIO 线速度在 header 系，角速度在 child 系；补偿 IMU 到机器人中心的杆臂；
 //   3) 每条通道都做：时间戳（未来容差、倒退、来源年龄、接收年龄）、有限性、参考点/配对检查；
 //   4) 健康 = 所有通道都有有效样本；不健康时发 planning/reset，恢复后不自动续跑旧任务。
 #include <algorithm>
@@ -16,9 +16,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -105,22 +107,50 @@ class RmInputAdapter : public rclcpp::Node {
   RmInputAdapter() : Node("rm_input_adapter") {
     // 坐标系
     planning_frame_ = declare_parameter<std::string>("planning_frame", "odom");
-    body_frame_ = declare_parameter<std::string>("body_frame", "base_link");
+    body_frame_ = declare_parameter<std::string>("body_frame", "base_footprint");
     sensor_frame_ = declare_parameter<std::string>("sensor_frame", "lidar_link");
 
     // 话题
-    odom_topic_ = declare_parameter<std::string>("odom_topic", "/Odometry_transformed");
-    velocity_topic_ = declare_parameter<std::string>("velocity_topic", "/LIVO2/imu_propagate");
-    cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/cloud_registered");
+    odom_topic_ = declare_parameter<std::string>("odom_topic", "/lio/robo_odom/imu_fre");
+    velocity_topic_ = declare_parameter<std::string>("velocity_topic", "/lio/odom/imu_fre");
+    cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/lio/cloud_world");
+    sensor_pose_topic_ = declare_parameter<std::string>("sensor_pose_topic", "/lio/odom/lidar_fre");
+    sensor_pose_frame_ = declare_parameter<std::string>("sensor_pose_frame", "base_link");
+    sensor_pose_offset_ = parse_offsets(
+        declare_parameter<std::string>("sensor_pose_offset_xyz", "-0.011,-0.02329,0.04412"));
+    const auto sensor_rotation = parse_offsets(
+        declare_parameter<std::string>("sensor_pose_rotation_xyzw", "0,0,0,1"));
+    if (sensor_pose_offset_.size() != 3 || sensor_rotation.size() != 4 ||
+        !std::all_of(sensor_pose_offset_.begin(), sensor_pose_offset_.end(),
+                     [](double v) { return std::isfinite(v); }) ||
+        !std::all_of(sensor_rotation.begin(), sensor_rotation.end(),
+                     [](double v) { return std::isfinite(v); })) {
+      throw std::invalid_argument("sensor pose extrinsics require finite xyz and xyzw values");
+    }
+    sensor_pose_rotation_ = tf2::Quaternion(
+        sensor_rotation[0], sensor_rotation[1], sensor_rotation[2], sensor_rotation[3]);
+    if (sensor_pose_rotation_.length2() < 1e-12) {
+      throw std::invalid_argument("sensor_pose_rotation_xyzw must be nonzero");
+    }
+    sensor_pose_rotation_.normalize();
 
     // 速度
-    velocity_frame_ = declare_parameter<std::string>("velocity_frame", "world");
+    velocity_frame_ = declare_parameter<std::string>("velocity_frame", "odom");
     velocity_frame_alias_ = declare_parameter<std::string>("velocity_frame_alias", "");
+    velocity_angular_in_child_frame_ =
+        declare_parameter<bool>("velocity_angular_in_child_frame", true);
     // YAML 里是字符串（与 Python 版一致）：留空 = 不补偿；格式 "x,y,z"
     body_center_offset_ = parse_offsets(
         declare_parameter<std::string>("body_center_offset_xyz", ""));
-    imu_to_body_offset_ = parse_offsets(
-        declare_parameter<std::string>("imu_to_body_offset_xyz", ""));
+    const auto imu_offset = declare_parameter<std::string>(
+        "imu_to_body_offset_xyz", "0,0.15613588482832483,-0.06724273543570404");
+    imu_to_body_offset_ = parse_offsets(imu_offset);
+    if (!imu_offset.empty() &&
+        (imu_to_body_offset_.size() != 3 ||
+         !std::all_of(imu_to_body_offset_.begin(), imu_to_body_offset_.end(),
+                      [](double v) { return std::isfinite(v); }))) {
+      throw std::invalid_argument("imu_to_body_offset_xyz must be empty or finite xyz");
+    }
     max_source_age_ = declare_parameter<double>("max_source_age", 0.5);
     max_receive_age_ = declare_parameter<double>("max_receive_age", 0.5);
     max_stamp_regression_ = declare_parameter<double>("max_stamp_regression", 0.0);
@@ -143,6 +173,9 @@ class RmInputAdapter : public rclcpp::Node {
     channels_["velocity"].name = "velocity";
     channels_["cloud"].name = "cloud";
     channels_["tf"].name = "tf";
+    if (!sensor_pose_topic_.empty()) {
+      channels_["sensor_odom"].name = "sensor_odom";
+    }
 
     // 订阅者，主要都是传感器话题
     const auto sensor_qos = rclcpp::SensorDataQoS();
@@ -155,6 +188,11 @@ class RmInputAdapter : public rclcpp::Node {
     cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         cloud_topic_, sensor_qos,
         [this](sensor_msgs::msg::PointCloud2::SharedPtr msg) { on_cloud(msg); });
+    if (!sensor_pose_topic_.empty()) {
+      sensor_odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+          sensor_pose_topic_, sensor_qos,
+          [this](nav_msgs::msg::Odometry::SharedPtr msg) { on_sensor_odom(msg); });
+    }
 
     body_pose_pub_ = create_publisher<nav_msgs::msg::Odometry>("body_pose", 10);
     sensor_pose_pub_ = create_publisher<nav_msgs::msg::Odometry>("sensor_pose", 10);
@@ -221,6 +259,23 @@ class RmInputAdapter : public rclcpp::Node {
   // 检查坐标合理性
   static bool finite3(double x, double y, double z) {
     return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+  }
+
+  static bool valid_pose(const geometry_msgs::msg::Pose &pose) {
+    const auto &p = pose.position;
+    const auto &q = pose.orientation;
+    const double norm2 = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+    return finite3(p.x, p.y, p.z) && finite3(q.x, q.y, q.z) &&
+           std::isfinite(q.w) && std::isfinite(norm2) && norm2 > 1e-12;
+  }
+
+  void record_transform(const std::string &source) {
+    auto &channel = channels_["tf"];
+    channel.count++;
+    channel.last_valid = now_s();
+    channel.last_receive = channel.last_valid;
+    channel.last_frame = source;
+    if (!jump_latched_) channel.error.clear();
   }
 
   // 拒绝时进行记录
@@ -302,14 +357,7 @@ class RmInputAdapter : public rclcpp::Node {
         return std::nullopt;
       }
     }
-    Channel &tf_channel = channels_["tf"];
-    tf_channel.count++;
-    tf_channel.last_valid = now_s();
-    tf_channel.last_receive = tf_channel.last_valid;
-    tf_channel.last_frame = target + "<-" + source;
-    if (!jump_latched_) {
-      tf_channel.error.clear();
-    }
+    record_transform(target + "<-" + source);
     return tf;
   }
 
@@ -320,7 +368,7 @@ class RmInputAdapter : public rclcpp::Node {
     if (msg->child_frame_id != body_frame_) {
       RCLCPP_ERROR(get_logger(),
                    "Child frame mismatch: %s child_frame_id='%s', configured body_frame='%s'. "
-                   "Please check the child_frame_id of /Odometry_transformed and the "
+                   "Please check the input child_frame_id and the "
                    "body_frame configuration in YAML. Rejecting this odometry sample.",
                    odom_topic_.c_str(), msg->child_frame_id.c_str(), body_frame_.c_str());
       reject(channel, "child_frame_id does not match configured body_frame");
@@ -332,8 +380,8 @@ class RmInputAdapter : public rclcpp::Node {
       return;
     }
     const auto &pose_in = msg->pose.pose;
-    if (!finite3(pose_in.position.x, pose_in.position.y, pose_in.position.z)) {
-      reject(channel, "non-finite position");
+    if (!valid_pose(pose_in)) {
+      reject(channel, "invalid position/orientation");
       return;
     }
 
@@ -346,7 +394,7 @@ class RmInputAdapter : public rclcpp::Node {
       return;
     }
 
-    auto tf = lookup(planning_frame_, body_frame_, stamp, true);
+    auto tf = lookup(planning_frame_, msg->header.frame_id, stamp, true);
     if (!tf) {
       return;
     }
@@ -410,6 +458,11 @@ class RmInputAdapter : public rclcpp::Node {
       reject(channel, "non-finite velocity");
       return;
     }
+    if ((velocity_angular_in_child_frame_ || imu_to_body_offset_.size() == 3) &&
+        !valid_pose(msg->pose.pose)) {
+      reject(channel, "velocity source requires a valid IMU pose");
+      return;
+    }
     velocity_msg_ = *msg;
     velocity_valid_ = true;
     velocity_stamp_ = stamp;
@@ -446,6 +499,19 @@ class RmInputAdapter : public rclcpp::Node {
     const auto &twist = velocity_msg_.twist.twist;
     tf2::Vector3 linear(twist.linear.x, twist.linear.y, twist.linear.z);
     tf2::Vector3 angular(twist.angular.x, twist.angular.y, twist.angular.z);
+    tf2::Quaternion imu_rotation;
+    if (velocity_angular_in_child_frame_ || imu_to_body_offset_.size() == 3) {
+      tf2::fromMsg(velocity_msg_.pose.pose.orientation, imu_rotation);
+      imu_rotation.normalize();
+    }
+    if (velocity_angular_in_child_frame_) {
+      angular = tf2::quatRotate(imu_rotation, angular);
+    }
+    if (imu_to_body_offset_.size() == 3) {
+      const tf2::Vector3 offset(imu_to_body_offset_[0], imu_to_body_offset_[1],
+                                imu_to_body_offset_[2]);
+      linear += angular.cross(tf2::quatRotate(imu_rotation, offset));
+    }
     if (frame != planning_frame_) {
       tf2::Quaternion q;
       tf2::fromMsg(tf.transform.rotation, q);
@@ -462,12 +528,55 @@ class RmInputAdapter : public rclcpp::Node {
   }
 
   // ------------------------------------------------------------------ 点云
+  void on_sensor_odom(const nav_msgs::msg::Odometry::SharedPtr msg) {
+    auto &channel = channels_["sensor_odom"];
+    channel.count++;
+    const double recv = now_s();
+    if (!accept_stamp(channel, stamp_s(msg->header), recv)) return;
+    if (msg->child_frame_id != sensor_pose_frame_ || !valid_pose(msg->pose.pose)) {
+      reject(channel, "sensor odometry has invalid pose/child_frame_id");
+      return;
+    }
+    const auto key = rclcpp::Time(msg->header.stamp).nanoseconds();
+    sensor_poses_[key] = *msg;
+    while (sensor_poses_.size() > 100) sensor_poses_.erase(sensor_poses_.begin());
+    channel.last_valid = channel.last_receive = recv;
+    channel.last_frame = msg->header.frame_id;
+    channel.error.clear();
+    const auto pending = pending_clouds_.find(key);
+    if (pending != pending_clouds_.end()) {
+      auto cloud = pending->second;
+      pending_clouds_.erase(pending);
+      process_cloud(cloud);
+    }
+  }
+
   void on_cloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
     Channel &channel = channels_["cloud"];
     channel.count++;
     const double recv = now_s();
     const double stamp = stamp_s(msg->header);
     if (!accept_stamp(channel, stamp, recv)) {
+      return;
+    }
+    process_cloud(msg);
+  }
+
+  void process_cloud(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
+    auto &channel = channels_["cloud"];
+    const double recv = now_s();
+    const double stamp = stamp_s(msg->header);
+    if (recv - stamp > max_source_age_) {
+      reject(channel, "cloud expired while waiting for sensor odometry");
+      return;
+    }
+    const auto key = rclcpp::Time(msg->header.stamp).nanoseconds();
+    if (!sensor_pose_topic_.empty() && sensor_poses_.find(key) == sensor_poses_.end()) {
+      pending_clouds_[key] = msg;
+      while (pending_clouds_.size() > 32) {
+        pending_clouds_.erase(pending_clouds_.begin());
+        reject(channel, "no matching sensor odometry; pending cloud queue full");
+      }
       return;
     }
     if (msg->width * msg->height == 0) {
@@ -524,18 +633,37 @@ class RmInputAdapter : public rclcpp::Node {
     }
 
     // 射线原点必须与云同时间戳
-    auto sensor_tf = lookup(planning_frame_, sensor_frame_, stamp, true);
-    if (!sensor_tf) {
-      return;
-    }
     nav_msgs::msg::Odometry sensor_pose;
     sensor_pose.header = msg->header;
     sensor_pose.header.frame_id = planning_frame_;
     sensor_pose.child_frame_id = sensor_frame_;
-    sensor_pose.pose.pose.position.x = sensor_tf->transform.translation.x;
-    sensor_pose.pose.pose.position.y = sensor_tf->transform.translation.y;
-    sensor_pose.pose.pose.position.z = sensor_tf->transform.translation.z;
-    sensor_pose.pose.pose.orientation = sensor_tf->transform.rotation;
+    if (sensor_pose_topic_.empty()) {
+      auto sensor_tf = lookup(planning_frame_, sensor_frame_, stamp, true);
+      if (!sensor_tf) return;
+      sensor_pose.pose.pose.position.x = sensor_tf->transform.translation.x;
+      sensor_pose.pose.pose.position.y = sensor_tf->transform.translation.y;
+      sensor_pose.pose.pose.position.z = sensor_tf->transform.translation.z;
+      sensor_pose.pose.pose.orientation = sensor_tf->transform.rotation;
+    } else {
+      const auto &source = sensor_poses_.at(key);
+      geometry_msgs::msg::Pose imu_pose = source.pose.pose;
+      if (source.header.frame_id != planning_frame_) {
+        auto tf = lookup(planning_frame_, source.header.frame_id, stamp, true);
+        if (!tf) return;
+        geometry_msgs::msg::Pose converted;
+        tf2::doTransform(imu_pose, converted, *tf);
+        imu_pose = converted;
+      }
+      tf2::Transform planning_to_imu;
+      tf2::fromMsg(imu_pose, planning_to_imu);
+      auto rotation = planning_to_imu.getRotation();
+      rotation.normalize();
+      planning_to_imu.setRotation(rotation);
+      const tf2::Transform imu_to_sensor(sensor_pose_rotation_, tf2::Vector3(
+          sensor_pose_offset_[0], sensor_pose_offset_[1], sensor_pose_offset_[2]));
+      tf2::toMsg(planning_to_imu * imu_to_sensor, sensor_pose.pose.pose);
+      record_transform(planning_frame_ + "<-" + sensor_frame_ + " (sensor odometry)");
+    }
     sensor_pose_pub_->publish(sensor_pose);
 
     sensor_msgs::msg::PointCloud2 out;
@@ -553,6 +681,20 @@ class RmInputAdapter : public rclcpp::Node {
   // ------------------------------------------------------------------ 健康
   void publish_health() {
     const double now = now_s();
+    for (auto it = pending_clouds_.begin(); it != pending_clouds_.end();) {
+      if (now - stamp_s(it->second->header) > max_source_age_) {
+        it = pending_clouds_.erase(it);
+        auto &channel = channels_["cloud"];
+        // 丢掉未配对旧帧；已有更新的有效云时，不让这条旧帧撤销当前任务。
+        if (channel.last_valid > 0.0 && now - channel.last_valid <= max_receive_age_) {
+          channel.rejected++;
+        } else {
+          reject(channel, "cloud expired: no same-stamp sensor odometry");
+        }
+      } else {
+        ++it;
+      }
+    }
     std::vector<std::string> reasons = collect_reasons(now);
     const bool healthy = reasons.empty();
 
@@ -634,7 +776,13 @@ class RmInputAdapter : public rclcpp::Node {
   // ------------------------------------------------------------------ 参数/状态
   std::string planning_frame_, body_frame_, sensor_frame_;
   std::string odom_topic_, velocity_topic_, cloud_topic_;
+  std::string sensor_pose_topic_, sensor_pose_frame_;
+  std::vector<double> sensor_pose_offset_;
+  tf2::Quaternion sensor_pose_rotation_;
+  std::map<int64_t, nav_msgs::msg::Odometry> sensor_poses_;
+  std::map<int64_t, sensor_msgs::msg::PointCloud2::SharedPtr> pending_clouds_;
   std::string velocity_frame_, velocity_frame_alias_;
+  bool velocity_angular_in_child_frame_{};
   std::vector<double> body_center_offset_, imu_to_body_offset_;
   double max_source_age_{}, max_receive_age_{}, max_stamp_regression_{}, max_future_stamp_{};
   int min_valid_points_{};
@@ -658,6 +806,7 @@ class RmInputAdapter : public rclcpp::Node {
   std::string velocity_reason_{"velocity_missing"};
 
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_, velocity_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sensor_odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr body_pose_pub_, sensor_pose_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub_;

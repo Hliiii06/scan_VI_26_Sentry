@@ -1,26 +1,35 @@
-# 影子接入参数模板（RM → SCAN，无底盘输出）
+# VI_27_Navigation / Super-LIO → SCAN 输入与任务参数。
 #
-# 本文件是 B1 的“参数模板”交付：它描述**默认假设**，不是实车标定结果。
-# 标有 UNKNOWN 的项必须在 I1 用现车/录包核对后才能作为实车依据。
-# 契约说明见 docs/interfaces/shadow_input_contract.md。
+# 默认外参对齐上游 super_lio/config/livox_360.yaml；上游更换标定后须同步更新。
 
 /sentry_scan/rm_input_adapter:
   ros__parameters:
-    # ---- 坐标系（PROPOSED，需现场核对）----
-    planning_frame: odom          # 局部规划系；当前取 /Odometry_transformed 的父 frame
+    # ---- 坐标系 ----
+    planning_frame: odom          # super_lio/config/livox_360.yaml 的 lio.output.world_frame_id
     task_frame: map               # 任务/路线系；用于 map→odom 跳变监测
-    body_frame: base_link         # 规划参考点所在 frame；RM 的 LIO 机体系，UNKNOWN 是否等于几何中心
+    body_frame: base_footprint    # /lio/robo_odom/imu_fre 的机器人中心参考点
     sensor_frame: lidar_link      # 雷达射线原点 frame
     body_center_offset_xyz: ""    # body_frame -> 规划参考中心的杆臂（米），空=不加偏移
-    imu_to_body_offset_xyz: ""    # IMU 点 -> 机体中心的杆臂（米），空=不做杆臂补偿
+    # 来自上游 lio.extrinsic.odom_robo=[0,-0.17,0,23.3,0,0]：
+    # 按 Super-LIO 源码 r_imu=-R_odom_robo*t_odom_robo，角度单位为度。
+    imu_to_body_offset_xyz: "0,0.15613588482832483,-0.06724273543570404"
 
-    # ---- 输入话题（RM main 7dfe71a 的现有发布）----
-    odom_topic: /Odometry_transformed
-    velocity_topic: /LIVO2/imu_propagate
-    cloud_topic: /cloud_registered
-    velocity_frame: world         # imu_propagate 的 header.frame_id；UNKNOWN 与 odom 的数值关系
+    # ---- 输入话题（VI_27_Navigation Super-LIO）----
+    odom_topic: /lio/robo_odom/imu_fre # 有机器人中心 pose，但上游未填 twist
+    velocity_topic: /lio/odom/imu_fre # IMU 点线速度在 header 系；角速度在 child 系
+    cloud_topic: /lio/cloud_world
+    velocity_frame: odom
+    velocity_angular_in_child_frame: true
     velocity_frame_alias: ""      # 若该名字数值上等同规划系（需 I1 核对），在此显式声明；
                                   # 留空且无 TF 时速度降级为零，不当作机体中心速度
+
+    # 当前上游未广播 odom->base_link/lidar_link TF，直接用点云同帧的 IMU 位姿。
+    # 外参取自 super_lio/config/livox_360.yaml 的 lio.extrinsic.lidar_imu；
+    # 若上游标定改变，须同步这两项及上面的 imu_to_body_offset_xyz。
+    sensor_pose_topic: /lio/odom/lidar_fre
+    sensor_pose_frame: base_link
+    sensor_pose_offset_xyz: "-0.011,-0.02329,0.04412"
+    sensor_pose_rotation_xyzw: "0,0,0,1"
 
     # ---- 时间 / TF 门控 ----
     max_source_age: 0.5           # now - header.stamp 上限
@@ -29,13 +38,8 @@
     max_future_stamp: 0.05        # 未来时间戳容差；超过即拒绝且不写入历史
     min_valid_points: 10          # 点云必须有至少这么多有限 xyz 点，否则拒绝该帧
     tf_lookup_timeout: 0.0      # 非阻塞；>0 会在单线程 executor 里阻塞 TF 订阅
-    tf_future_tolerance: 0.15   # 允许用最新 TF 顶替的最大偏差。实测：/Odometry_transformed
-                                # 9.95 Hz（周期 0.1005 s）且 TfTransformer 先发消息、
-                                # 后广播同 stamp 的 odom→base_link，按消息时刻查询必然
-                                # 缺最新样本；0.05 会让 sensor_pose/云路径持续被拒。
-                                # 0.15 = 一个周期 + 余量（查询延迟记录在 tf.last_lookup_delay_s）
-    odom_in_planning_frame: true  # 里程计已在规划系时直接用其位姿（真实 TfTransformer
-                                  # 先发 /Odometry_transformed、再广播同 stamp 的 odom→base_link）
+    tf_future_tolerance: 0.15   # 仅用于仍需查询 TF 的输入；点云/射线原点默认按 stamp 配对
+    odom_in_planning_frame: true  # 直接使用机器人中心 pose，不再次应用雷达/IMU 外参
     require_tf: true
     cloud_assume_planning_frame: false   # true 时不再对 cloud 做 TF（仅当确认云已在规划系）
 

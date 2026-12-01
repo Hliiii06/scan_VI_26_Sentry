@@ -270,7 +270,7 @@ Visualization Manager:
     Max Intensity: 4096
     Min Color: 0; 0; 0
     Min Intensity: 0
-    Name: RM cloud (/cloud_registered, real)
+    Name: Super-LIO cloud (/lio/cloud_world)
     Position Transformer: XYZ
     Selectable: true
     Size (Pixels): 2
@@ -282,7 +282,7 @@ Visualization Manager:
       Filter size: 10
       History Policy: Keep Last
       Reliability Policy: Best Effort
-      Value: /cloud_registered
+      Value: /lio/cloud_world
     Use Fixed Frame: true
     Use rainbow: true
     Value: true
@@ -500,7 +500,7 @@ Visualization Manager:
       Value: false
     Enabled: true
     Keep: 1
-    Name: RM odom (/Odometry_transformed)
+    Name: Super-LIO robot odom (/lio/robo_odom/imu_fre)
     Position Tolerance: 0.05
     Shape:
       Alpha: 1
@@ -518,7 +518,7 @@ Visualization Manager:
       Filter size: 10
       History Policy: Keep Last
       Reliability Policy: Best Effort
-      Value: /Odometry_transformed
+      Value: /lio/robo_odom/imu_fre
     Value: true
   Enabled: true
   Global Options:

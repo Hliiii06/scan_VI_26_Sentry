@@ -1,37 +1,17 @@
-"""RM → SCAN 影子接入入口（I1/I2）：真实输入，**不驱动车辆**。
+"""VI_27_Navigation / Super-LIO → SCAN 实车接入入口。
 
-数据流（全部在 /sentry_scan 命名空间内）：
+Super-LIO 位姿、速度、点云 → rm_input_adapter → body_pose / sensor_pose / cloud
+    → scan_planner_node → planning/bspline → closed_loop_controller
+    → controller_cmdvel_topic（默认 /cmd_vel，对接上游 UART 的 twist_topic）。
 
-    RM 话题/TF ──> rm_input_adapter ──> body_pose / sensor_pose / cloud ──> scan_planner_node
-                          │                                                     │ planning/bspline
-                          │                                                     v
-                          │                                        closed_loop_controller
-                          │                                                     │ cmd_vel -> /cmd_vel
-                          └── health/health_ok ──> shadow_guard <──────────────┘
-                                                       │            ▲
-                                                       │            └── grid_map/cloud_update（地图真的在更新吗）
-                                                       └─> cmd_vel_shadow（只记录/显示，不接车）
+目标/Path 经 task_adapter 从消息坐标系转换到规划系（默认 odom）。
+Mode 2 航点直接使用规划系坐标；Mode 3 默认接收外部 Path，显式给出
+reference_path_file 时才启动 YAML 路线发布器，周期输入持续触发重规划。
 
-    任务侧：RViz/上层目标 ──> task/goal_in ──> task_adapter ──> goal ──> FSM (Mode 1)
-            终端三维目标 ──> task/goal_3d_in ──> task_adapter ──> goal_3d ──> FSM (Mode 1)
-            全局规划/可选参考路线发布器 ──> task/path_in ──> task_adapter ──> initial_path ──> FSM (Mode 3)
-
-    task_adapter 按消息时间戳把目标/路线从它们的 header.frame_id 转换到规划系；
-    FSM 本身不做 frame 变换，因此**不能**把 map 下的坐标直接接进 FSM。
-
-本入口的硬性边界：
-  * **没有**“下发真实命令”的开关；不启动 UART、Nav2、LIO、registration、机器人驱动、
-    运动模拟器或 PCD 渲染。RM 原有链由它自己的部署入口启动，本文件只订阅其话题与 TF。
-  * 不启动 `open_loop_controller`（它直接发布模拟里程计，不是实车接口）。
-  * 目标与参考路线一律经过 `task_adapter` 做显式坐标变换；空 frame 或查不到 TF 的输入被拒绝。
-    Mode 2 的航点来自参数文件，按约定必须是**规划系**坐标（配置期输入，不做运行期变换）。
-  * `shadow_guard` 只创建 `cmd_vel_shadow` 发布者，并周期检查 ROS 图中是否出现
-    `/cmd_vel`、`/cmd_vel_remap` 发布者；一旦出现影子输出立即归零。
-
-回放（B3）与在线只读影子的区别：
-  * 在线影子：与 RM 共用 ROS domain，只读；
-  * 回放：`replay:=true` 时必须显式设置独立的 ROS_DOMAIN_ID，并把录包中的控制话题重映射到
-    隔离名称（见 docs/interfaces/shadow_input_contract.md 的回放步骤），禁止把录包命令发到车辆。
+点云射线原点来自同 stamp 的 /lio/odom/lidar_fre 与配置外参，默认不依赖
+上游当前缺少的 odom->base_link/lidar_link TF。map 任务仍需要 map->odom。
+本入口不启动 UART、Nav2、LIO、重定位或模拟器；这些由上游部署启动。
+replay:=true 时需独立 ROS_DOMAIN_ID、/clock 及隔离的 controller_cmdvel_topic。
 """
 
 import os
@@ -145,8 +125,9 @@ def _setup(context):
 
     common = {"use_sim_time": use_sim_time}
     nodes = [
-        LogInfo(msg="SHADOW MODE (no chassis output): adapter -> SCAN -> candidate velocity; "
-                    "shadow_guard only records cmd_vel_shadow. No UART/Nav2/LIO/simulator started."),
+        LogInfo(msg="Super-LIO -> SCAN -> closed_loop_controller; cmd_vel output: "
+                    + value("controller_cmdvel_topic")
+                    + ". No UART/Nav2/LIO/simulator started by this launch."),
         Node(
             package="sentry_scan_adapter_cpp", executable="rm_input_adapter",
             name="rm_input_adapter",
@@ -158,6 +139,8 @@ def _setup(context):
                 "odom_topic": adapter_odom,
                 "velocity_topic": adapter_velocity,
                 "cloud_topic": adapter_cloud,
+                "sensor_pose_topic": value("sensor_pose_topic"),
+                "sensor_pose_frame": value("sensor_pose_frame"),
                 "max_source_age": float(value("max_source_age")),
                 "max_receive_age": float(value("max_receive_age")),
                 "tf_future_tolerance": float(value("tf_future_tolerance")),
@@ -250,17 +233,20 @@ def generate_launch_description():
         DeclareLaunchArgument("task_frame", default_value="map"),
         DeclareLaunchArgument("body_frame", default_value="base_footprint"),
         DeclareLaunchArgument("sensor_frame", default_value="lidar_link"),
-        DeclareLaunchArgument("velocity_frame", default_value="world"),
-        DeclareLaunchArgument("odom_topic", default_value="/Odometry_transformed"),
-        DeclareLaunchArgument("velocity_topic", default_value="/LIVO2/imu_propagate"),
-        DeclareLaunchArgument("cloud_topic", default_value="/cloud_registered"),
+        DeclareLaunchArgument("velocity_frame", default_value="odom"),
+        DeclareLaunchArgument("odom_topic", default_value="/lio/robo_odom/imu_fre"),
+        DeclareLaunchArgument("velocity_topic", default_value="/lio/odom/imu_fre"),
+        DeclareLaunchArgument("cloud_topic", default_value="/lio/cloud_world"),
+        DeclareLaunchArgument("sensor_pose_topic", default_value="/lio/odom/lidar_fre",
+                              description="与点云同 stamp 的 IMU 位姿；留空时改用雷达 TF"),
+        DeclareLaunchArgument("sensor_pose_frame", default_value="base_link",
+                              description="sensor_pose_topic 的 child_frame_id（Super-LIO IMU 系）"),
         DeclareLaunchArgument("max_source_age", default_value="0.5"),
         DeclareLaunchArgument("max_receive_age", default_value="0.5"),
         DeclareLaunchArgument("tf_future_tolerance", default_value="0.15",
                               description="同一时刻 TF 与消息并发到达时，允许用最新 TF 顶替的最大偏差"),
         DeclareLaunchArgument("odom_in_planning_frame", default_value="true",
-                              description="里程计消息已在规划系时直接用其位姿"
-                                          "（避免依赖先发消息后发 TF 的动态查询）"),
+                              description="里程计消息已在规划系时直接使用 Super-LIO 机器人中心位姿"),
         DeclareLaunchArgument("require_tf", default_value="true"),
         DeclareLaunchArgument("require_center_velocity", default_value="false",
                               description="true = 没有杆臂补偿时拒绝速度（twist 置零）"),
@@ -282,9 +268,7 @@ def generate_launch_description():
                               description="心跳超过该时间影子输出归零"),
         DeclareLaunchArgument("start_rviz", default_value="false"),
         DeclareLaunchArgument("controller_cmdvel_topic", default_value="/cmd_vel",
-                              description="跟踪器速度输出去向：默认 cmd_vel_candidate（经命令闸门）；"
-                                          "设为 /cmd_vel 则**绕过闸门直连底盘**，"
-                                          "仅在轮子离地的台架测试中使用，落地必须改回默认"),
+                              description="跟踪器 Twist 输出；匹配 VI_27_Navigation UART 的 twist_topic"),
         DeclareLaunchArgument("use_sim_time", default_value="false",
                               description="仅回放时为 true，且必须有 /clock"),
         DeclareLaunchArgument("replay", default_value="false",

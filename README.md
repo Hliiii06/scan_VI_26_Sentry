@@ -4,9 +4,9 @@
 RM→SCAN 实车适配层、RViz 配置与启动入口。**不含**仿真包（Gazebo/mockamap/开环预览）、
 文档、实验脚本与历史结果。
 
-- 运行链实现语言：**全 C++**（SCAN 本体 + 6 个适配节点）
+- 运行链实现语言：**全 C++**（SCAN 本体、输入/任务适配器、闭环跟踪器）
 - 构建系统：ROS 2 Humble + colcon（ament_cmake）
-- 默认**不向底盘输出任何速度**：影子模式下速度只出现在 `/sentry_scan/cmd_vel_shadow`
+- 当前默认对接 `~/VI_27_Navigation` 的 **Super-LIO**；跟踪器默认向 `/cmd_vel` 输出速度。
 
 ---
 
@@ -15,11 +15,12 @@ RM→SCAN 实车适配层、RViz 配置与启动入口。**不含**仿真包（G
 ```
   实车 (RM)                              SCAN-Planner (本仓库)                      输出
   ─────────                              ────────────────────                       ────
-  /Odometry_transformed ─┐
-  /LIVO2/imu_propagate  ─┼─> rm_input_adapter ─> body_pose / sensor_pose / cloud ─┐
-  /cloud_registered     ─┘        │                                             │
+  /lio/robo_odom/imu_fre ─┐
+  /lio/odom/imu_fre      ─┤
+  /lio/odom/lidar_fre    ─┼─> rm_input_adapter ─> body_pose / sensor_pose / cloud ─┐
+  /lio/cloud_world      ─┘        │                                             │
                                   └─> health_ok / health / planning/reset        │
-  TF: odom→base_link, odom→camera_init（静态单位）                                │
+  TF: map→odom（用于 map 任务）；射线原点使用点云同帧 LIO 位姿与雷达外参             │
                                                                                  v
   RViz 2D Goal Pose ─> task/goal_in ─> task_adapter ─> goal ──┐            scan_planner_node
   参考路线     ─> task/path_in ─> task_adapter ─> initial_path ┤            （FSM 三模式）
@@ -107,7 +108,7 @@ source install/setup.bash        # 每个新终端都要 source
 
 ### 启动（直连实车）
 ```bash
-# 先按原有方式启动实车：LIO(laserMapping)、点云、TfTransformer、uart_node
+# 先按 VI_27_Navigation 的方式启动 Super-LIO、TfTransformer、uart_node
 # 然后：
 ros2 launch sentry_scan_adapter_cpp sentry_scan_shadow.launch.py start_rviz:=true
 # 启动后：跟踪器直接向 /cmd_vel 输出速度 → uart_node → 电控
@@ -118,12 +119,25 @@ ros2 launch sentry_scan_adapter_cpp sentry_scan_shadow.launch.py start_rviz:=tru
 |---|---|---|
 | `start_rviz` | false | 是否同时启动 RViz（现场建议 true） |
 | `planning_frame` | odom | 规划系（现场已确认用 odom） |
-| `odom_topic` / `velocity_topic` / `cloud_topic` | 实车三话题 | 输入 |
+| `odom_topic` | `/lio/robo_odom/imu_fre` | 机器人中心 pose（base_footprint）；上游未填 twist |
+| `velocity_topic` | `/lio/odom/imu_fre` | IMU 点速度；适配器转换角速度并补偿杆臂 |
+| `cloud_topic` | `/lio/cloud_world` | odom 系世界点云 |
+| `sensor_pose_topic` | `/lio/odom/lidar_fre` | 与云同 stamp 的 IMU pose；留空时使用雷达 TF |
 | `robot_height` / `robot_radius` | 0.15 / 0.26 | 碰撞包络（现场实测确认的圆柱尺寸） |
 | `safety_margin` | 0.0 | 额外余量 |
 | `navi_mode` | 1 | 1=目标、2=参数航点、3=参考路线 |
 | `controller_cmdvel_topic` | `/cmd_vel` | 跟踪器输出去向（本副本默认直连底盘） |
 | `shadow_guard` / `cmd_gate` / `input_gate` | 无 | 本副本已移除这些安全节点 |
+
+Mode 3 接入全局规划时，沿用原有底盘输出等参数，增加 `navi_mode:=3`，省略
+`reference_path_file`。全局规划器向 `/sentry_scan/task/path_in` 周期发布
+`nav_msgs/msg/Path`；每帧仍触发重规划。上游 `/lio/path` 是已行驶轨迹，不是任务路径。
+
+标定参数在 `src/sentry_scan_adapter_cpp/config/shadow_contract.yaml`：
+`sensor_pose_offset_xyz` / `sensor_pose_rotation_xyzw` 来自 Super-LIO 的
+`lio.extrinsic.lidar_imu`；`imu_to_body_offset_xyz` 按其源码公式
+`-R_odom_robo * t_odom_robo` 取自 `lio.extrinsic.odom_robo`。默认值对齐上游
+`super_lio/config/livox_360.yaml`。上游更新标定时须同步这些参数。
 
 ### 台架/落地前的检查（本副本无软件限幅，务必先做）
 ```bash
@@ -137,7 +151,7 @@ ros2 topic info -v /cmd_vel
 ## 4. RViz 说明
 
 固定坐标系 = `odom`。已配置的关键显示：
-- **RM cloud (/cloud_registered, real)**：真实点云（橙色）
+- **Super-LIO cloud (/lio/cloud_world)**：上游世界系点云
 - **Sensor Cloud**：适配后进入 SCAN 的云（白色）
 - **Occupancy**：体素占据（青色方块，0.05 m）
 - **Inflated Occupancy**：膨胀包络（橙色半透明，0.06 m）
@@ -185,15 +199,15 @@ ros2 topic echo /sentry_scan/goal_point --field pose.position
 
 ---
 
-## 5. 实车已确认的事实（现场实测）
+## 5. 当前上游接口（按 VI_27_Navigation 源码，运行频率待实测）
 
 | 项 | 值 |
 |---|---|
-| 输入话题 | `/Odometry_transformed`(odom, ~10 Hz)、`/LIVO2/imu_propagate`(world, ~185 Hz)、`/cloud_registered`(camera_init, ~10 Hz, point_step=48) |
-| TF | 动态 `odom→base_link`、`map→odom`；静态 `odom→camera_init`(单位)、`base_link→base_footprint`、`base_footprint→lidar_link` |
-| 规划系 | `odom`（已确认） |
+| 输入话题 | `/lio/robo_odom/imu_fre`、`/lio/odom/imu_fre`、`/lio/odom/lidar_fre`、`/lio/cloud_world` |
+| TF | TfTransformer 发布 `odom→base_footprint`；当前源码未发布 IMU/雷达 TF，因此射线原点使用同帧 LIO pose 加外参 |
+| 规划系 | `odom`，对齐 Super-LIO 的 `lio.output.world_frame_id` |
 | 碰撞包络 | 半径 0.26 m、高 0.15 m 的圆柱（已确认，**不得为通过而缩小**） |
-| 速度语义 | `imu_propagate` 的 `world` **不在 TF 中** → 速度前馈按设计降级为零；候选速度由位置闭环产生 |
+| 速度语义 | `/lio/odom/imu_fre` 的 linear 在 odom，angular 在 IMU；适配器统一到规划系并用 `v_body=v_imu+ω×r` 补偿参考点 |
 | 底盘入口 | `/cmd_vel`（`uart_node` 与 `TfTransformer` 订阅，`geometry_msgs/Twist`，RELIABLE/VOLATILE） |
 | 旋转语义 | RM `uart_node` 把 `linear.z` 当 yaw（仅特殊区域/SCAN 接管分支），`angular.z` 不被使用 |
 | 电控接管前置 | `uart_node` 的 `control_id=25` 只在 `is_in_special_area` 或 `enable_scan_control_` 成立时下发；否则电控可能忽略速度——**开车前必须确认该条件成立** |
@@ -202,7 +216,7 @@ ros2 topic echo /sentry_scan/goal_point --field pose.position
 
 ## 6. 安全与停车条件
 
-- 影子模式**不会**向底盘输出；启动日志里会明确写 `SHADOW MODE (no chassis output)`。
+- 当前 launch 默认向 `/cmd_vel` 输出；启动日志会打印实际输出话题。需要只看候选速度时显式设置 `controller_cmdvel_topic:=cmd_vel_candidate`。
 - 本副本**没有**软件限幅/默认拒发/超时归零；安全完全依赖：① 单一速度源检查；
   ② 安全员守急停；③ 现场实测过的 MCU 看门狗。
 - 接管前必须现场实测（不可引用仿真值）：
@@ -217,7 +231,7 @@ ros2 topic echo /sentry_scan/goal_point --field pose.position
 
 ## 7. 已知限制
 
-- `world` 速度语义未解析 → 速度前馈为 0（不影响位置闭环规划，但接管后的速度环质量未验证）。
+- Super-LIO 外参须与适配器配置一致；本轮验证使用合成输入，尚未验证新上游在实车上的频率、时钟和控制效果。
 - 旋转当前不透传（跟踪器 `yaw_candidate_enabled=false`；RM 的 yaw 走 `linear.z`）。
 - 规划出路径 ≠ 车辆能安全通过；包络/几何参考点已目视确认，但未做标定级验证。
 - 本副本不含仿真包与历史文档；完整证据与决策记录在迁移工作区 `~/adapt_VI_26_Sentry`。
