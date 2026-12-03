@@ -70,6 +70,12 @@ if(BUILD_TESTING)
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "1")
   ament_add_pytest_test(
+    test_controller_completion
+    test/test_controller_completion.py
+    PYTHON_EXECUTABLE /usr/bin/python3
+    TIMEOUT 30
+    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
+  ament_add_pytest_test(
     test_reference_path_publisher_unit
     test/test_reference_path_publisher_unit.py
     PYTHON_EXECUTABLE /usr/bin/python3

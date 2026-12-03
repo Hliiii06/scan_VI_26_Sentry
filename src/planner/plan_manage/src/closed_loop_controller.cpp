@@ -12,6 +12,7 @@
 //   3. 收到新轨迹时用消息自带的 start_time 对齐执行时间，而不是无条件把
 //      exec_time 清零，使其与 FSM 的 local_data_.start_time_ 时序一致。
 //   4. 增加 odom 有效性/新鲜度检查、显式 reset（取消）输入与轨迹合法性校验。
+//   5. 轨迹结束且实际到点后清除轨迹，拒绝已完成轨迹的重复消息。
 
 #include <algorithm>
 #include <cmath>
@@ -237,6 +238,15 @@ private:
       return;
     }
 
+    const rclcpp::Time start_time(msg->start_time);
+    if (have_completed_trajectory_ && start_time <= completed_traj_start_time_)
+    {
+      RCLCPP_WARN(get_logger(),
+                  "Ignoring trajectory %lld: start_time is no newer than the completed trajectory",
+                  static_cast<long long>(msg->traj_id));
+      return;
+    }
+
     Eigen::MatrixXd points(3, msg->pos_pts.size());
     for (size_t i = 0; i < msg->pos_pts.size(); ++i)
     {
@@ -281,7 +291,6 @@ private:
     //   2) 已经过期（elapsed 超过容忍上限）-> 拒绝，不再从头执行，避免旧轨迹重新驱动底盘。
     //   3) start_time 明显在未来（时钟异常）-> 拒绝。
     // 只有落在容忍窗口内的轨迹才被接受，并按 elapsed 起算。
-    const rclcpp::Time start_time(msg->start_time);
     if (start_time.seconds() <= 1e-5)
     {
       // 无 start_time 就无法判断新旧。取消之后必须拒绝（否则绕过取消闩锁）；
@@ -340,6 +349,7 @@ private:
     // hold 模式锁定接收轨迹瞬间的机身朝向。
     hold_yaw_ = odom_yaw_;
     have_hold_yaw_ = true;
+    accepted_traj_start_time_ = start_time;
     receive_traj_ = true;
     RCLCPP_INFO(get_logger(), "Received trajectory %ld, duration %.3fs, start at t=%.3fs",
                 static_cast<long long>(traj_id_), traj_duration_, exec_time_);
@@ -438,7 +448,15 @@ private:
     command.angular.z = yaw_command;
 
     if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
-      command = geometry_msgs::msg::Twist();
+    {
+      // 到点是本条轨迹的终结状态。仅本周期归零会在遥控移开后再次追踪旧终点。
+      completed_traj_start_time_ = accepted_traj_start_time_;
+      have_completed_trajectory_ = true;
+      clearTrajectory("trajectory completed; waiting for a new trajectory");
+      publishExecutionFrozen(false);
+      publishStop();
+      return;
+    }
 
     if (!yaw_candidate_enabled_)
       command.angular.z = 0.0;
@@ -473,6 +491,9 @@ private:
   rclcpp::Time last_update_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time last_odom_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time cancel_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time accepted_traj_start_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time completed_traj_start_time_{0, 0, RCL_ROS_TIME};
+  bool have_completed_trajectory_{false};
   double time_forward_, kp_pos_, kp_yaw_;
   double max_vx_, max_vy_, max_vyaw_, finish_dist_;
   double spin_rate_{0.0}, odom_timeout_{0.5}, start_time_align_limit_{0.5};

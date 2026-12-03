@@ -274,6 +274,7 @@ namespace scan_planner
     if (!adjustGlobalTargetIfOccupied())
       return false;
 
+    // 可视化部分
     constexpr double step_size_t = 0.1;
     int i_end = floor(planner_manager_->global_data_.global_duration_ / step_size_t);
     std::vector<Eigen::Vector3d> gloabl_traj(i_end);
