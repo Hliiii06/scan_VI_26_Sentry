@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <stdexcept>
+#include <bspline_opt/reference_path_cost.h>
 // using namespace std;
 
 namespace scan_planner
@@ -18,6 +20,9 @@ namespace scan_planner
     lambda2_ = get_double("optimization.lambda_collision", -1.0);
     lambda3_ = get_double("optimization.lambda_feasibility", -1.0);
     lambda4_ = get_double("optimization.lambda_fitness", -1.0);
+    lambda_reference_path_ = get_double("optimization.lambda_reference_path", 1.0);
+    if (!std::isfinite(lambda_reference_path_) || lambda_reference_path_ < 0.0)
+      throw std::invalid_argument("optimization.lambda_reference_path must be finite and non-negative");
     dist0_ = get_double("optimization.dist0", -1.0);
     max_vel_ = get_double("optimization.max_vel", -1.0);
     max_acc_ = get_double("optimization.max_acc", -1.0);
@@ -1166,6 +1171,12 @@ namespace scan_planner
 
     Eigen::MatrixXd grad_3D = lambda1_ * g_smoothness + new_lambda2_ * g_distance +
                               lambda3_ * g_feasibility;
+    if (lambda_reference_path_ > 0.0 && reference_path_.size() >= 2)
+    {
+      Eigen::MatrixXd path_gradient;
+      f_combine += lambda_reference_path_ * referencePathCost(cps_.points, reference_path_, path_gradient);
+      grad_3D += lambda_reference_path_ * path_gradient;
+    }
     grad_3D.row(2).setZero();
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }
@@ -1194,6 +1205,14 @@ namespace scan_planner
 
     Eigen::MatrixXd grad_3D = lambda1_ * g_smoothness + lambda4_ * g_fitness +
                               lambda3_ * g_feasibility;
+    if (lambda_reference_path_ > 0.0 && reference_path_.size() >= 2)
+    {
+      Eigen::MatrixXd path_gradient;
+      // Retain the collision-free rebound shape during time refinement.
+      // Pulling toward the original global route here can undo an obstacle detour.
+      f_combine += lambda_reference_path_ * referenceKnotCost(cps_.points, ref_pts_, path_gradient);
+      grad_3D += lambda_reference_path_ * path_gradient;
+    }
     grad_3D.row(2).setZero();
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }

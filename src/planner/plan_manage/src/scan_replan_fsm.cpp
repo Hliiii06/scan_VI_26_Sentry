@@ -1191,6 +1191,23 @@ namespace scan_planner
       }
     }
 
+    // Use only the current ordered segment, so the optimizer follows this portion of the route.
+    std::vector<Eigen::Vector3d> local_reference;
+    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && target_t > t_proj)
+    {
+      local_reference.push_back(start_pt_);
+      const double reference_dt = std::min(t_step, 0.05);
+      for (double t = t_proj; t < target_t; t += reference_dt)
+      {
+        const auto point = planner_manager_->global_data_.getPosition(t);
+        if ((point - local_reference.back()).norm() > 1e-6)
+          local_reference.push_back(point);
+      }
+      if ((local_target_pt_ - local_reference.back()).norm() > 1e-6)
+        local_reference.push_back(local_target_pt_);
+    }
+    planner_manager_->setLocalReferencePath(local_reference);
+
     const double braking_distance = max_acc > 1e-6
         ? (max_vel * max_vel) / (2.0 * max_acc)
         : std::numeric_limits<double>::infinity();

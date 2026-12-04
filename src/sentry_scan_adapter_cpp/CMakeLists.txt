@@ -42,6 +42,10 @@ install(TARGETS rm_input_adapter task_adapter reference_path_publisher
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_mode3_reference_tracking test/test_mode3_reference_tracking.py
+    PYTHON_EXECUTABLE /usr/bin/python3
+    TIMEOUT 60
+    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1)
   ament_add_pytest_test(test_super_lio_inputs test/test_super_lio_inputs.py
     PYTHON_EXECUTABLE /usr/bin/python3
     TIMEOUT 60

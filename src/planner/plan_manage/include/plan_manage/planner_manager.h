@@ -36,6 +36,8 @@ namespace scan_planner
                                  const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc);
 
     void initPlanModules(rclcpp::Node *node, PlanningVisualization::Ptr vis = nullptr);
+    // Mode3's current global-reference segment, already expressed in the planning frame.
+    void setLocalReferencePath(const std::vector<Eigen::Vector3d> &path);
 
     PlanParameters pp_;
     LocalTrajData local_data_;
@@ -50,6 +52,8 @@ namespace scan_planner
     BsplineOptimizer::Ptr bspline_optimizer_rebound_;
 
     int continuous_failures_count_{0};
+    bool reference_path_tracking_{true};
+    std::vector<Eigen::Vector3d> local_reference_path_;
 
     // 地形跟随的 z 参考：让局部轨迹每个点的 z 由同一张地面网格决定，
     // 与运动模拟器的 z 语义一致（不再是起终点之间的线性插值）。

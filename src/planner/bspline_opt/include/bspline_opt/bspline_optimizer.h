@@ -62,6 +62,7 @@ namespace scan_planner
     // required inputs
     void setControlPoints(const Eigen::MatrixXd &points);
     void setBsplineInterval(const double &ts);
+    void setReferencePath(const std::vector<Eigen::Vector3d> &path) { reference_path_ = path; }
     void setCostFunction(const int &cost_function);
     void setTerminateCond(const int &max_num_id, const int &max_time_id);
 
@@ -113,6 +114,8 @@ namespace scan_planner
     double lambda2_, new_lambda2_; // distance weight
     double lambda3_;               // feasibility weight
     double lambda4_;               // curve fitting
+    double lambda_reference_path_{1.0};
+    std::vector<Eigen::Vector3d> reference_path_;
     int a;
     //
     double dist0_;             // safe distance

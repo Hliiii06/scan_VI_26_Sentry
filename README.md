@@ -139,6 +139,15 @@ Mode 3 接入全局规划时，沿用原有底盘输出等参数，增加 `navi_
 `reference_path_file`。全局规划器向 `/sentry_scan/task/path_in` 周期发布
 `nav_msgs/msg/Path`；每帧仍触发重规划。上游 `/lio/path` 是已行驶轨迹，不是任务路径。
 
+Mode 3 的局部轨迹默认沿当前青色全局参考段采样初始化，并在初次优化中加入参考贴合
+软约束；时间细化阶段保持已经避障成功的局部形状，避免重新拉回障碍物中。
+这样减少无障碍时红黄局部轨迹切弯、绕大弧的问题。参考段保持原有
+顺序和 Z 高度形状；主要优化仍调整 XY，碰撞检查与运动约束继续生效，遇障允许偏离。
+`sentry_planner.yaml` 中 `manager.reference_path_tracking` 控制此行为，设为 false 可恢复
+原来的局部初始化；`optimization.lambda_reference_path` 是独立的贴合权重，越大越倾向于
+贴合参考，0 仅关闭该代价（仍沿参考初始化）。它不同于细化阶段的 `lambda_fitness`。
+这些参数在启动时读取，修改后需重启节点；贴合是软约束，不保证逐个精确经过航点。
+
 标定参数在 `src/sentry_scan_adapter_cpp/config/shadow_contract.yaml`：
 `sensor_pose_offset_xyz` / `sensor_pose_rotation_xyzw` 来自 Super-LIO 的
 `lio.extrinsic.lidar_imu`；`imu_to_body_offset_xyz` 按其源码公式

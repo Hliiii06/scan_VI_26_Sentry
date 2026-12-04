@@ -2,6 +2,7 @@
 #include <plan_manage/planner_manager.h>
 #include <chrono>
 #include <thread>
+#include <bspline_opt/reference_path_cost.h>
 
 namespace scan_planner
 {
@@ -154,6 +155,9 @@ namespace scan_planner
     pp_.feasibility_tolerance_ = get_double("manager.feasibility_tolerance", 0.0);
     pp_.ctrl_pt_dist = get_double("manager.control_points_distance", -1.0);
     pp_.planning_horizon_ = get_double("manager.planning_horizon", 5.0);
+    if (!node->has_parameter("manager.reference_path_tracking"))
+      node->declare_parameter<bool>("manager.reference_path_tracking", true);
+    reference_path_tracking_ = node->get_parameter("manager.reference_path_tracking").as_bool();
 
     local_data_.traj_id_ = 0;
     grid_map_.reset(new GridMap);
@@ -169,6 +173,11 @@ namespace scan_planner
   }
 
   // !SECTION
+
+  void SCANPlannerManager::setLocalReferencePath(const std::vector<Eigen::Vector3d> &path)
+  {
+    local_reference_path_ = reference_path_tracking_ ? path : std::vector<Eigen::Vector3d>{};
+  }
 
   // SECTION rebond replanning
 
@@ -197,6 +206,9 @@ namespace scan_planner
     /*** STEP 1: INIT ***/
     double ts = (start_pt - local_target_pt).norm() > 0.1 ? pp_.ctrl_pt_dist / pp_.max_vel_ * 1.2 : pp_.ctrl_pt_dist / pp_.max_vel_ * 5; // pp_.ctrl_pt_dist / pp_.max_vel_ is too tense, and will surely exceed the acc/vel limits
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
+    const bool use_reference = reference_path_tracking_ && local_reference_path_.size() >= 2;
+    bspline_optimizer_rebound_->setReferencePath(
+        use_reference ? local_reference_path_ : std::vector<Eigen::Vector3d>{});
     static bool flag_first_call = true, flag_force_polynomial = false;
     bool flag_regenerate = false;
     do
@@ -205,7 +217,25 @@ namespace scan_planner
       start_end_derivatives.clear();
       flag_regenerate = false;
 
-      if (flag_first_call || flag_polyInit || flag_force_polynomial /*|| ( start_pt - local_target_pt ).norm() < 1.0*/) // Initial path generated from a min-snap traj by order.
+      if (use_reference && !flag_randomPolyTraj)
+      {
+        // Seed from the entire reference segment, retaining its bends rather than joining only endpoints.
+        auto route = local_reference_path_;
+        route.front() = start_pt;
+        route.back() = local_target_pt;
+        double length = 0.0;
+        for (size_t i = 1; i < route.size(); ++i)
+          length += (route[i] - route[i - 1]).norm();
+        const int segments = std::max(6, static_cast<int>(std::ceil(length / pp_.ctrl_pt_dist)));
+        const double duration = std::max(1.5 * length / pp_.max_vel_,
+                                         2.0 * std::sqrt(length / pp_.max_acc_));
+        ts = duration / segments;
+        point_set = resampleReferencePath(route, segments + 1);
+        start_end_derivatives = {start_vel, local_target_vel, start_acc, Eigen::Vector3d::Zero()};
+        flag_first_call = false;
+        flag_force_polynomial = false;
+      }
+      else if (flag_first_call || flag_polyInit || flag_force_polynomial /*|| ( start_pt - local_target_pt ).norm() < 1.0*/) // Initial path generated from a min-snap traj by order.
       {
         flag_first_call = false;
         flag_force_polynomial = false;
@@ -353,6 +383,15 @@ namespace scan_planner
         continuous_failures_count_++;
         return false;
       }
+    }
+    else if (use_reference)
+    {
+      // Preserve Mode3's supplied height profile, including during the random fallback attempt.
+      const auto reference = resampleReferencePath(local_reference_path_, point_set.size());
+      for (size_t i = 0; i < point_set.size(); ++i)
+        point_set[i].z() = reference[i].z();
+      point_set.front().z() = start_pt.z();
+      point_set.back().z() = local_target_pt.z();
     }
     else
     {
