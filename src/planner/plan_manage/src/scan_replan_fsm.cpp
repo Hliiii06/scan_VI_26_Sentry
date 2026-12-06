@@ -252,6 +252,7 @@ namespace scan_planner
     end_pt_ = waypoints.back();
     std::vector<Eigen::Vector3d> reference_waypoints(waypoints.begin() + 1, waypoints.end());
 
+    // 可视化，Rviz里面的白色大球
     for (size_t i = 0; i < waypoints.size(); i++)
     {
       visualization_->displayGoalPoint(waypoints[i], Eigen::Vector4d(0, 0.5, 0.5, 1), 0.3, i);
@@ -275,6 +276,7 @@ namespace scan_planner
       return false;
 
     // 可视化部分
+    // 全局多项式轨迹：Rviz里面的青色轨迹，每隔0.1秒取一个点做显示
     constexpr double step_size_t = 0.1;
     int i_end = floor(planner_manager_->global_data_.global_duration_ / step_size_t);
     std::vector<Eigen::Vector3d> gloabl_traj(i_end);
@@ -404,6 +406,7 @@ namespace scan_planner
 
     std::vector<Eigen::Vector3d> waypoints;
     std::string path_error;
+    // waypoint 加z高，做稀疏处理：目前设置为0.5m
     if (!prepareReferenceWaypoints(*msg, body_height_, 0.5, waypoints, &path_error))
     {
       RCLCPP_WARN(node_->get_logger(), "Ignoring initial_path: %s", path_error.c_str());
@@ -412,6 +415,7 @@ namespace scan_planner
 
     trigger_ = true;
     end_pt_ = waypoints.back();
+    // 生成全局轨迹并进行管理
     bool success = planGlobalTrajByWaypoints(waypoints);
 
     if (success)
@@ -713,12 +717,14 @@ namespace scan_planner
 
     case GEN_NEW_TRAJ:
     {
+      // 先尝试能否衔接上之前轨迹的速度以及加速度，以让运动平滑
       setStartStateFromOdomOrCurrentTraj();
 
       // Eigen::Vector3d rot_x = odom_orient_.toRotationMatrix().block(0, 0, 3, 1);
       // start_yaw_(0)         = atan2(rot_x(1), rot_x(0));
       // start_yaw_(1) = start_yaw_(2) = 0.0;
 
+      // 判断是不是第一次进入这个状态或者从别的状态重新切换到这个状态
       bool flag_random_poly_init;
       if (timesOfConsecutiveStateCalls().first == 1)
         flag_random_poly_init = false;
@@ -943,14 +949,17 @@ namespace scan_planner
 
   void SCANReplanFSM::setStartStateFromOdomOrCurrentTraj()
   {
+    // odom_pos_的更新速度根据odom发布的频率
     start_pt_ = odom_pos_;
     start_vel_ = odom_vel_;
     start_acc_.setZero();
 
+    // 如果是第一次启动，会在这里返回
     LocalTrajData *info = &planner_manager_->local_data_;
     if (info->start_time_.seconds() < 1e-5 || info->duration_ <= 1e-5)
       return;
 
+    // 这里是检查轨迹是否是未开始或者已经超时大于2秒钟了
     const double raw_t_cur = (node_->now() - info->start_time_).seconds();
     if (raw_t_cur < -1e-3 || raw_t_cur > info->duration_ + 0.2)
       return;
@@ -959,6 +968,7 @@ namespace scan_planner
     start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
     start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
 
+    // 如果衔接上之前的轨迹但是发现目标方向和上一段轨迹的速度方向成钝角，则回到0速度
     const Eigen::Vector2d to_goal = end_pt_.head<2>() - odom_pos_.head<2>();
     if (to_goal.norm() > 1e-3 && start_vel_.head<2>().dot(to_goal) < 0.0)
     {
@@ -1014,9 +1024,10 @@ namespace scan_planner
     }
   }
 
+  // 第一层，第一个flag被强制设为true
   bool SCANReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
   {
-
+    // 获得向前进行局部B样条优化的一个局部目标点
     getLocalTarget();
 
     bool plan_success =
@@ -1102,12 +1113,15 @@ namespace scan_planner
   {
     const double max_vel = planner_manager_->pp_.max_vel_;
     const double max_acc = planner_manager_->pp_.max_acc_;
+    // 全局轨迹的有效执行总时长
     const double duration = planner_manager_->global_data_.global_duration_;
+    // 计算一次时间步长，目前配置的 planning_horizon_ = 3.5，mxa_vel = 1.0 所以采用的是0.175
     double t_step = max_vel > 1e-6 ? planning_horizon_ / 20.0 / max_vel : 0.01;
     t_step = std::max(t_step, 0.01);
 
     double t_proj = 0.0;
     double min_dist_to_start = 9999.0;
+    // 这个循环的作用是当车开到轨迹中间时，需要继续向前寻找下一个局部目标点
     for (double t = 0.0; t < duration; t += t_step)
     {
       Eigen::Vector3d pos_t = planner_manager_->global_data_.getPosition(t);
@@ -1122,9 +1136,13 @@ namespace scan_planner
     double target_t = duration;
     double total_dist = 0.0;
     bool target_found = false;
+    // 找到离起点直线距离最短的轨迹点
     Eigen::Vector3d prev_pos = planner_manager_->global_data_.getPosition(t_proj);
+    RCLCPP_INFO(node_->get_logger(), "最近点为 x: %2f, y: %2f, z: %2f", prev_pos[0], prev_pos[1], prev_pos[2]);
+
     local_target_pt_ = end_pt_;
 
+    // 找到最近的大于规划视野的轨迹点
     for (double t = t_proj; t < duration; t += t_step)
     {
       Eigen::Vector3d pos_t = planner_manager_->global_data_.getPosition(t);
@@ -1138,12 +1156,14 @@ namespace scan_planner
       }
       prev_pos = pos_t;
     }
+    RCLCPP_INFO(node_->get_logger(), "当前局部目标点为 x: %2f, y: %2f, z: %2f", local_target_pt_[0], local_target_pt_[1], local_target_pt_[2]);
     planner_manager_->global_data_.last_progress_time_ = target_found ? target_t : duration;
 
     auto targetOccupancy = [&](const Eigen::Vector3d &pt) {
       return planner_manager_->grid_map_->getInflateOccupancy(pt, estimateYawFromSegment(odom_pos_, pt));
     };
 
+    // 如果局部目标点被占据，先向前查找，如果不存在空闲的点，再回退查找
     if (targetOccupancy(local_target_pt_) != 0)
     {
       bool found_free_target = false;
@@ -1208,9 +1228,8 @@ namespace scan_planner
     }
     planner_manager_->setLocalReferencePath(local_reference);
 
-    const double braking_distance = max_acc > 1e-6
-        ? (max_vel * max_vel) / (2.0 * max_acc)
-        : std::numeric_limits<double>::infinity();
+    // 判断是否需要刹车
+    const double braking_distance = max_acc > 1e-6 ? (max_vel * max_vel) / (2.0 * max_acc) : std::numeric_limits<double>::infinity();
     if ((end_pt_ - local_target_pt_).norm() < braking_distance)
     {
       // local_target_vel_ = (end_pt_ - init_pt_).normalized() * planner_manager_->pp_.max_vel_ * (( end_pt_ - local_target_pt_ ).norm() / ((planner_manager_->pp_.max_vel_*planner_manager_->pp_.max_vel_)/(2*planner_manager_->pp_.max_acc_)));
@@ -1220,10 +1239,14 @@ namespace scan_planner
     else
     {
       local_target_vel_ = planner_manager_->global_data_.getVelocity(target_t);
+      // 小限幅
       if (local_target_vel_.norm() > max_vel)
         local_target_vel_ = local_target_vel_.normalized() * max_vel;
       // cout << "AA" << endl;
     }
+
+    RCLCPP_INFO(node_->get_logger(), "最终目标坐标，速度: 坐标：%2f, %2f, %2f, 速度：%2f, %2f, %2f", local_target_pt_[0], local_target_pt_[1], local_target_pt_[2],
+                                                                                                local_target_vel_[0], local_target_vel_[1], local_target_vel_[2]);
   }
 
 } // namespace scan_planner

@@ -143,8 +143,10 @@ Mode 3 的局部轨迹默认沿当前青色全局参考段采样初始化，并�
 软约束；时间细化阶段保持已经避障成功的局部形状，避免重新拉回障碍物中。
 这样减少无障碍时红黄局部轨迹切弯、绕大弧的问题。参考段保持原有
 顺序和 Z 高度形状；主要优化仍调整 XY，碰撞检查与运动约束继续生效，遇障允许偏离。
-`sentry_planner.yaml` 中 `manager.reference_path_tracking` 控制此行为，设为 false 可恢复
-原来的局部初始化；`optimization.lambda_reference_path` 是独立的贴合权重，越大越倾向于
+实车 `sentry_scan_shadow.launch.py` 提供 `reference_path_tracking:=true/false`（默认 true），
+覆盖 YAML 中的 `manager.reference_path_tracking`；false 同时关闭参考段初始化与新增贴合代价，
+恢复原来的局部规划。直接启动规划节点时仍可通过 YAML 设置该参数。
+`optimization.lambda_reference_path` 是独立的贴合权重，越大越倾向于
 贴合参考，0 仅关闭该代价（仍沿参考初始化）。它不同于细化阶段的 `lambda_fitness`。
 这些参数在启动时读取，修改后需重启节点；贴合是软约束，不保证逐个精确经过航点。
 

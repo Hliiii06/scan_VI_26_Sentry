@@ -206,9 +206,9 @@ namespace scan_planner
     /*** STEP 1: INIT ***/
     double ts = (start_pt - local_target_pt).norm() > 0.1 ? pp_.ctrl_pt_dist / pp_.max_vel_ * 1.2 : pp_.ctrl_pt_dist / pp_.max_vel_ * 5; // pp_.ctrl_pt_dist / pp_.max_vel_ is too tense, and will surely exceed the acc/vel limits
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
+    // 是否开启全局贴合
     const bool use_reference = reference_path_tracking_ && local_reference_path_.size() >= 2;
-    bspline_optimizer_rebound_->setReferencePath(
-        use_reference ? local_reference_path_ : std::vector<Eigen::Vector3d>{});
+    bspline_optimizer_rebound_->setReferencePath(use_reference ? local_reference_path_ : std::vector<Eigen::Vector3d>{});
     static bool flag_first_call = true, flag_force_polynomial = false;
     bool flag_regenerate = false;
     do
@@ -217,6 +217,7 @@ namespace scan_planner
       start_end_derivatives.clear();
       flag_regenerate = false;
 
+      // 开全局贴合时的分支
       if (use_reference && !flag_randomPolyTraj)
       {
         // Seed from the entire reference segment, retaining its bends rather than joining only endpoints.
@@ -245,14 +246,18 @@ namespace scan_planner
         double dist = (start_pt - local_target_pt).norm();
         double time = pow(pp_.max_vel_, 2) / pp_.max_acc_ > dist ? sqrt(dist / pp_.max_acc_) : (dist - pow(pp_.max_vel_, 2) / pp_.max_acc_) / pp_.max_vel_ + 2 * pp_.max_vel_ / pp_.max_acc_;
 
+        // 第一次初始化时使用两点进行多项式
         if (!flag_randomPolyTraj)
         {
           gl_traj = PolynomialTraj::one_segment_traj_gen(start_pt, start_vel, start_acc, local_target_pt, local_target_vel, Eigen::Vector3d::Zero(), time);
         }
         else
         {
+          RCLCPP_INFO(node_->get_logger(), "开始尝试中点随机点");
+          // 做插值
           Eigen::Vector3d horizon_dir = ((start_pt - local_target_pt).cross(Eigen::Vector3d(0, 0, 1))).normalized();
           Eigen::Vector3d vertical_dir = ((start_pt - local_target_pt).cross(horizon_dir)).normalized();
+          // ？？？
           Eigen::Vector3d random_inserted_pt = (start_pt + local_target_pt) / 2 +
                                                (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * horizon_dir * 0.8 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989) +
                                                (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * vertical_dir * 0.4 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989);
@@ -268,6 +273,7 @@ namespace scan_planner
         double t;
         bool flag_too_far;
         ts *= 1.5; // ts will be divided by 1.5 in the next
+        // 每次调小时间步长，以获得足够密集的控制点
         do
         {
           ts /= 1.5;
@@ -277,6 +283,7 @@ namespace scan_planner
           for (t = 0; t < time; t += ts)
           {
             Eigen::Vector3d pt = gl_traj.evaluate(t);
+            // 两个点之间的最大阈值
             if ((last_pt - pt).norm() > pp_.ctrl_pt_dist * 1.5)
             {
               flag_too_far = true;
@@ -296,6 +303,7 @@ namespace scan_planner
       {
 
         double t;
+        // 
         double t_cur = (node_->now() - local_data_.start_time_).seconds();
 
         vector<double> pseudo_arc_length;
@@ -311,7 +319,9 @@ namespace scan_planner
         }
         t -= ts;
 
+        // 重新计算需要执行的时间
         double poly_time = (local_data_.position_traj_.evaluateDeBoorT(t) - local_target_pt).norm() / pp_.max_vel_ * 2;
+        // 如果大于时间步长，就重新进行多项式初始化
         if (poly_time > ts)
         {
           PolynomialTraj gl_traj = PolynomialTraj::one_segment_traj_gen(local_data_.position_traj_.evaluateDeBoorT(t),
@@ -398,9 +408,11 @@ namespace scan_planner
       applyLinearZReference(point_set, start_pt(2), local_target_pt(2));
     }
 
+    // 进行B样条初始化
     Eigen::MatrixXd ctrl_pts;
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
 
+    // 这里进行障碍检查和得多绕障的轨迹
     vector<vector<Eigen::Vector3d>> a_star_paths;
     a_star_paths = bspline_optimizer_rebound_->initControlPoints(ctrl_pts, true);
 
@@ -514,6 +526,7 @@ namespace scan_planner
     }
 
     // insert intermediate points if too far
+    // 如果两个点之间差距过大，会进行插值，但是目前用不到
     vector<Eigen::Vector3d> inter_points;
     double dist_thresh = max(total_len / 8, 4.0);
 
@@ -543,6 +556,7 @@ namespace scan_planner
     // }
 
     // write position matrix
+    // 给每两个waypoints之间的路径分配时间，首段时间和尾端时间翻倍
     int pt_num = inter_points.size();
     Eigen::MatrixXd pos(3, pt_num);
     for (int i = 0; i < pt_num; ++i)
@@ -558,6 +572,7 @@ namespace scan_planner
     time(0) *= 2.0;
     time(time.rows() - 1) *= 2.0;
 
+    // 根据时间要求以及速度、加速度要求生成全局多项式轨迹供参考
     PolynomialTraj gl_traj;
     if (pos.cols() >= 3)
       gl_traj = PolynomialTraj::minSnapTraj(pos, start_vel, end_vel, start_acc, end_acc, time);
@@ -566,6 +581,7 @@ namespace scan_planner
     else
       return false;
 
+    // 创建一个对象对全局轨迹进行管理
     auto time_now = node_->now();
     global_data_.setGlobalTraj(gl_traj, time_now);
 
