@@ -1,5 +1,6 @@
 // #include <fstream>
 #include <plan_manage/planner_manager.h>
+#include <plan_manage/initialization_utils.h>
 #include <chrono>
 #include <thread>
 #include <bspline_opt/reference_path_cost.h>
@@ -158,6 +159,16 @@ namespace scan_planner
     if (!node->has_parameter("manager.reference_path_tracking"))
       node->declare_parameter<bool>("manager.reference_path_tracking", true);
     reference_path_tracking_ = node->get_parameter("manager.reference_path_tracking").as_bool();
+    if (!std::isfinite(pp_.max_vel_) || pp_.max_vel_ <= 0.0 ||
+        !std::isfinite(pp_.max_acc_) || pp_.max_acc_ <= 0.0 ||
+        !std::isfinite(pp_.ctrl_pt_dist) || pp_.ctrl_pt_dist <= 1e-6 ||
+        !std::isfinite(pp_.planning_horizon_) || pp_.planning_horizon_ <= 0.0)
+      throw std::invalid_argument("manager velocity, acceleration, control point distance and horizon must be finite and positive");
+    RCLCPP_INFO(node_->get_logger(),
+                "Mode3 reference_path_tracking=%s (read at startup); "
+                "manager horizon=%.2f m, max_vel=%.2f m/s, max_acc=%.2f m/s^2",
+                reference_path_tracking_ ? "true" : "false",
+                pp_.planning_horizon_, pp_.max_vel_, pp_.max_acc_);
 
     local_data_.traj_id_ = 0;
     grid_map_.reset(new GridMap);
@@ -193,6 +204,13 @@ namespace scan_planner
     cout << "start: " << start_pt.transpose() << ", " << start_vel.transpose() << "\ngoal:" << local_target_pt.transpose() << ", " << local_target_vel.transpose()
          << endl;
 
+    if (!start_pt.allFinite() || !start_vel.allFinite() || !start_acc.allFinite() ||
+        !local_target_pt.allFinite() || !local_target_vel.allFinite())
+    {
+      RCLCPP_ERROR(node_->get_logger(), "Rejecting non-finite local planning state");
+      continuous_failures_count_++;
+      return false;
+    }
     if ((start_pt - local_target_pt).norm() < 0.2)
     {
       cout << "Close to goal" << endl;
@@ -227,6 +245,12 @@ namespace scan_planner
         double length = 0.0;
         for (size_t i = 1; i < route.size(); ++i)
           length += (route[i] - route[i - 1]).norm();
+        if (!std::isfinite(length) || length / pp_.ctrl_pt_dist > kMaxInitializationPoints - 2)
+        {
+          RCLCPP_WARN(node_->get_logger(), "Reference initialization exceeds the sample limit");
+          continuous_failures_count_++;
+          return false;
+        }
         const int segments = std::max(6, static_cast<int>(std::ceil(length / pp_.ctrl_pt_dist)));
         const double duration = std::max(1.5 * length / pp_.max_vel_,
                                          2.0 * std::sqrt(length / pp_.max_acc_));
@@ -251,13 +275,13 @@ namespace scan_planner
         {
           gl_traj = PolynomialTraj::one_segment_traj_gen(start_pt, start_vel, start_acc, local_target_pt, local_target_vel, Eigen::Vector3d::Zero(), time);
         }
-        else
+        else // 此外使用三个点进行多项式初始化
         {
           RCLCPP_INFO(node_->get_logger(), "开始尝试中点随机点");
           // 做插值
           Eigen::Vector3d horizon_dir = ((start_pt - local_target_pt).cross(Eigen::Vector3d(0, 0, 1))).normalized();
           Eigen::Vector3d vertical_dir = ((start_pt - local_target_pt).cross(horizon_dir)).normalized();
-          // ？？？
+          // 随失败次数增加逐渐向两边的震荡
           Eigen::Vector3d random_inserted_pt = (start_pt + local_target_pt) / 2 +
                                                (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * horizon_dir * 0.8 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989) +
                                                (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * vertical_dir * 0.4 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989);
@@ -270,110 +294,98 @@ namespace scan_planner
           gl_traj = PolynomialTraj::minSnapTraj(pos, start_vel, local_target_vel, start_acc, Eigen::Vector3d::Zero(), t);
         }
 
-        double t;
-        bool flag_too_far;
-        ts *= 1.5; // ts will be divided by 1.5 in the next
-        // 每次调小时间步长，以获得足够密集的控制点
-        do
+        double t = 0.0;
+        bool sampled = false;
+        ts *= 1.5;
+        for (int attempt = 0; attempt < 16 && rclcpp::ok(); ++attempt)
         {
           ts /= 1.5;
           point_set.clear();
-          flag_too_far = false;
+          if (!std::isfinite(time) || time <= 0.0 || !std::isfinite(ts) || ts <= 1e-6 ||
+              std::ceil(time / ts) > kMaxInitializationPoints)
+            break;
+          bool too_far = false;
           Eigen::Vector3d last_pt = gl_traj.evaluate(0);
-          for (t = 0; t < time; t += ts)
+          const int count = static_cast<int>(std::ceil(time / ts));
+          for (int i = 0; i < count; ++i)
           {
-            Eigen::Vector3d pt = gl_traj.evaluate(t);
-            // 两个点之间的最大阈值
+            t = i * ts;
+            const Eigen::Vector3d pt = gl_traj.evaluate(t);
+            if (!pt.allFinite()) break;
             if ((last_pt - pt).norm() > pp_.ctrl_pt_dist * 1.5)
             {
-              flag_too_far = true;
+              too_far = true;
               break;
             }
-            last_pt = pt;
             point_set.push_back(pt);
+            last_pt = pt;
           }
-        } while (flag_too_far || point_set.size() < 7); // To make sure the initial path has enough points.
-        t -= ts;
-        start_end_derivatives.push_back(gl_traj.evaluateVel(0));
-        start_end_derivatives.push_back(local_target_vel);
-        start_end_derivatives.push_back(gl_traj.evaluateAcc(0));
-        start_end_derivatives.push_back(gl_traj.evaluateAcc(t));
+          if (!too_far && point_set.size() == static_cast<size_t>(count) && point_set.size() >= 7)
+          {
+            sampled = true;
+            break;
+          }
+        }
+        if (!sampled)
+        {
+          RCLCPP_WARN(node_->get_logger(), "Polynomial initialization failed within the sampling budget");
+          continuous_failures_count_++;
+          return false;
+        }
+        start_end_derivatives = {gl_traj.evaluateVel(0), local_target_vel,
+                                 gl_traj.evaluateAcc(0), gl_traj.evaluateAcc(t)};
       }
+
       else // Initial path generated from previous trajectory.
       {
-
-        double t;
-        // 
-        double t_cur = (node_->now() - local_data_.start_time_).seconds();
-
-        vector<double> pseudo_arc_length;
-        vector<Eigen::Vector3d> segment_point;
-        pseudo_arc_length.push_back(0.0);
-        for (t = t_cur; t < local_data_.duration_ + 1e-3; t += ts)
+        const double t_cur = (node_->now() - local_data_.start_time_).seconds();
+        // Failed replans can consume the entire old trajectory. Never index an empty tail.
+        if (!std::isfinite(t_cur) || !std::isfinite(local_data_.duration_) ||
+            t_cur < 0.0 || t_cur >= local_data_.duration_ ||
+            std::ceil((local_data_.duration_ - t_cur) / ts) + 1 > kMaxInitializationPoints)
         {
-          segment_point.push_back(local_data_.position_traj_.evaluateDeBoorT(t));
-          if (t > t_cur)
-          {
-            pseudo_arc_length.push_back((segment_point.back() - segment_point[segment_point.size() - 2]).norm() + pseudo_arc_length.back());
-          }
+          RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                              "Old local trajectory is expired or too long; using polynomial initialization");
+          flag_force_polynomial = true;
+          flag_regenerate = true;
+          continue;
         }
-        t -= ts;
 
-        // 重新计算需要执行的时间
-        double poly_time = (local_data_.position_traj_.evaluateDeBoorT(t) - local_target_pt).norm() / pp_.max_vel_ * 2;
-        // 如果大于时间步长，就重新进行多项式初始化
+        std::vector<Eigen::Vector3d> segment_point;
+        const int count = static_cast<int>(std::ceil((local_data_.duration_ - t_cur) / ts));
+        for (int i = 0; i <= count; ++i)
+          segment_point.push_back(local_data_.position_traj_.evaluateDeBoorT(
+              std::min(t_cur + i * ts, local_data_.duration_)));
+
+        const double tail_t = local_data_.duration_;
+        const double poly_time = (segment_point.back() - local_target_pt).norm() / pp_.max_vel_ * 2;
+        if (!std::isfinite(poly_time) || std::ceil(poly_time / ts) + segment_point.size() + 1 > kMaxInitializationPoints)
+        {
+          flag_force_polynomial = true;
+          flag_regenerate = true;
+          continue;
+        }
         if (poly_time > ts)
         {
-          PolynomialTraj gl_traj = PolynomialTraj::one_segment_traj_gen(local_data_.position_traj_.evaluateDeBoorT(t),
-                                                                        local_data_.velocity_traj_.evaluateDeBoorT(t),
-                                                                        local_data_.acceleration_traj_.evaluateDeBoorT(t),
-                                                                        local_target_pt, local_target_vel, Eigen::Vector3d::Zero(), poly_time);
-
-          for (t = ts; t < poly_time; t += ts)
-          {
-            if (!pseudo_arc_length.empty())
-            {
-              segment_point.push_back(gl_traj.evaluate(t));
-              pseudo_arc_length.push_back((segment_point.back() - segment_point[segment_point.size() - 2]).norm() + pseudo_arc_length.back());
-            }
-            else
-            {
-              RCLCPP_ERROR(node_->get_logger(), "pseudo_arc_length is empty; aborting replan");
-              continuous_failures_count_++;
-              return false;
-            }
-          }
+          auto bridge = PolynomialTraj::one_segment_traj_gen(
+              segment_point.back(), local_data_.velocity_traj_.evaluateDeBoorT(tail_t),
+              local_data_.acceleration_traj_.evaluateDeBoorT(tail_t),
+              local_target_pt, local_target_vel, Eigen::Vector3d::Zero(), poly_time);
+          for (int i = 1; i * ts < poly_time; ++i)
+            segment_point.push_back(bridge.evaluate(i * ts));
         }
-
-        double sample_length = 0;
-        double cps_dist = pp_.ctrl_pt_dist * 1.5; // cps_dist will be divided by 1.5 in the next
-        size_t id = 0;
-        do
+        segment_point.push_back(local_target_pt);
+        std::string sample_error;
+        if (!sampleInitialPolyline(segment_point, pp_.ctrl_pt_dist, point_set, sample_error))
         {
-          cps_dist /= 1.5;
-          point_set.clear();
-          sample_length = 0;
-          id = 0;
-          while ((id <= pseudo_arc_length.size() - 2) && sample_length <= pseudo_arc_length.back())
-          {
-            if (sample_length >= pseudo_arc_length[id] && sample_length < pseudo_arc_length[id + 1])
-            {
-              point_set.push_back((sample_length - pseudo_arc_length[id]) / (pseudo_arc_length[id + 1] - pseudo_arc_length[id]) * segment_point[id + 1] +
-                                  (pseudo_arc_length[id + 1] - sample_length) / (pseudo_arc_length[id + 1] - pseudo_arc_length[id]) * segment_point[id]);
-              sample_length += cps_dist;
-            }
-            else
-              id++;
-          }
-          point_set.push_back(local_target_pt);
-        } while (point_set.size() < 7); // If the start point is very close to end point, this will help
-
-        start_end_derivatives.push_back(local_data_.velocity_traj_.evaluateDeBoorT(t_cur));
-        start_end_derivatives.push_back(local_target_vel);
-        start_end_derivatives.push_back(local_data_.acceleration_traj_.evaluateDeBoorT(t_cur));
-        start_end_derivatives.push_back(Eigen::Vector3d::Zero());
-
-        if (point_set.size() > pp_.planning_horizon_ / pp_.ctrl_pt_dist * 3) // The initial path is abnormally too long!
+          RCLCPP_WARN(node_->get_logger(), "Unable to reuse trajectory: %s", sample_error.c_str());
+          flag_force_polynomial = true;
+          flag_regenerate = true;
+          continue;
+        }
+        start_end_derivatives = {local_data_.velocity_traj_.evaluateDeBoorT(t_cur), local_target_vel,
+                                 local_data_.acceleration_traj_.evaluateDeBoorT(t_cur), Eigen::Vector3d::Zero()};
+        if (point_set.size() > pp_.planning_horizon_ / pp_.ctrl_pt_dist * 3)
         {
           flag_force_polynomial = true;
           flag_regenerate = true;
@@ -413,6 +425,12 @@ namespace scan_planner
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
 
     // 这里进行障碍检查和得多绕障的轨迹
+    if (ctrl_pts.cols() < 7 || !ctrl_pts.allFinite())
+    {
+      RCLCPP_ERROR(node_->get_logger(), "Invalid control points after initialization");
+      continuous_failures_count_++;
+      return false;
+    }
     vector<vector<Eigen::Vector3d>> a_star_paths;
     a_star_paths = bspline_optimizer_rebound_->initControlPoints(ctrl_pts, true);
 

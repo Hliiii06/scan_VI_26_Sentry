@@ -47,8 +47,8 @@ def distances_to_polyline(points, reference):
     return np.min(np.linalg.norm(points[:, None, :2] - projections, axis=2), axis=1)
 
 
-@pytest.mark.parametrize("with_obstacle", [False, True])
-def test_mode3_tracks_reference_and_allows_detour(tmp_path, with_obstacle):
+def plan_reference(tmp_path, with_obstacle, reference_tracking=True):
+    tmp_path.mkdir(parents=True, exist_ok=True)
     driver = Driver(tmp_path)
     trajectories, global_markers, occupancy = [], [], []
     try:
@@ -62,6 +62,9 @@ def test_mode3_tracks_reference_and_allows_detour(tmp_path, with_obstacle):
         source = Path(get_package_share_directory("scan_planner")) / "config/sentry_planner.yaml"
         params = yaml.safe_load(source.read_text())["/sentry_sim/scan_planner_node"]["ros__parameters"]
         params.update({"fsm.navi_mode": 3, "grid_map.frame_id": "odom",
+                       "manager.reference_path_tracking": reference_tracking,
+                       # Keep the corner inside one horizon for a controlled on/off comparison.
+                       "fsm.planning_horizon": 3.5, "manager.planning_horizon": 3.5,
                        "visualization_frame_id": "odom", "grid_map.ground_height": -2.0,
                        "grid_map.body_height": 0.075, "grid_map.need_extrinsic": False,
                        "grid_map.strict_sensor_pairing": True,
@@ -113,15 +116,35 @@ def test_mode3_tracks_reference_and_allows_detour(tmp_path, with_obstacle):
         reference = next(m for m in global_markers if m.id == 0 and m.points)
         reference = np.array([(p.x, p.y, p.z) for p in reference.points])
         deviations = distances_to_polyline(curve, reference)
-        print(f"obstacle={with_obstacle}: mean deviation={deviations.mean():.4f} m, "
-              f"max deviation={deviations.max():.4f} m")
-        if with_obstacle:
-            clearance = np.min(np.linalg.norm(curve[:, :2] - (1.025, 0.025), axis=1))
-            print(f"minimum clearance to occupied voxel center={clearance:.4f} m")
-            assert clearance > 0.26, "Reference fitting must allow a collision-free detour"
-            assert np.max(np.abs(curve[:, 1])) > 0.24
-        else:
-            assert deviations.mean() < 0.07, "Local trajectory cuts away from the global reference"
-            assert deviations.max() < 0.18, "Local trajectory forms an excessive corner-cutting arc"
+        duration = trajectories[0].knots[-4] - trajectories[0].knots[3]
+        mean_speed = np.linalg.norm(np.diff(curve, axis=0), axis=1).sum() / duration
+        print(f"tracking={reference_tracking}, obstacle={with_obstacle}: "
+              f"mean deviation={deviations.mean():.4f} m, max deviation={deviations.max():.4f} m, "
+              f"duration={duration:.3f} s, mean speed={mean_speed:.3f} m/s")
+        return curve, reference
     finally:
         driver.close()
+
+
+@pytest.mark.parametrize("with_obstacle", [False, True])
+def test_mode3_tracks_reference_and_allows_detour(tmp_path, with_obstacle):
+    curve, reference = plan_reference(tmp_path, with_obstacle)
+    deviations = distances_to_polyline(curve, reference)
+    if with_obstacle:
+        clearance = np.min(np.linalg.norm(curve[:, :2] - (1.025, 0.025), axis=1))
+        print(f"minimum clearance to occupied voxel center={clearance:.4f} m")
+        assert clearance > 0.26, "Reference fitting must allow a collision-free detour"
+        assert np.max(np.abs(curve[:, 1])) > 0.24
+    else:
+        assert deviations.mean() < 0.07, "Local trajectory cuts away from the global reference"
+        assert deviations.max() < 0.18, "Local trajectory forms an excessive corner-cutting arc"
+
+
+def test_reference_switch_changes_planning_on_the_same_corner(tmp_path):
+    legacy, legacy_reference = plan_reference(tmp_path / "legacy", False, False)
+    tracking, tracking_reference = plan_reference(tmp_path / "tracking", False, True)
+    assert np.allclose(legacy_reference, tracking_reference), "The global route must stay the same"
+    legacy_error = distances_to_polyline(legacy, legacy_reference)
+    tracking_error = distances_to_polyline(tracking, tracking_reference)
+    assert legacy_error.mean() > tracking_error.mean() + 0.1
+    assert legacy_error.max() > tracking_error.max() + 0.2

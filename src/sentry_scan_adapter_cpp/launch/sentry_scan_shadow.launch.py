@@ -117,6 +117,10 @@ def _setup(context):
     pairing_tolerance = float(value("sensor_pairing_tolerance"))
     start_rviz = _as_bool(value("start_rviz"))
     log_dir = os.path.expanduser(value("shadow_log_dir"))
+    # 默认保留 YAML；只有显式给出启动参数时才覆盖贴合开关。
+    tracking_arg = value("reference_path_tracking").strip()
+    tracking_overrides = ({"manager.reference_path_tracking": _as_bool(tracking_arg)}
+                          if tracking_arg else {})
 
     # 直连实车版本：适配器直接消费实车话题（断流闸门与命令闸门已移除）
     adapter_odom = value("odom_topic")
@@ -128,6 +132,9 @@ def _setup(context):
         LogInfo(msg="Super-LIO -> SCAN -> closed_loop_controller; cmd_vel output: "
                     + value("controller_cmdvel_topic")
                     + ". No UART/Nav2/LIO/simulator started by this launch."),
+        LogInfo(msg="Planner config: " + planner_yaml
+                    + "; reference_path_tracking source: "
+                    + ("launch argument=" + tracking_arg if tracking_arg else "YAML")),
         Node(
             package="sentry_scan_adapter_cpp", executable="rm_input_adapter",
             name="rm_input_adapter",
@@ -158,7 +165,7 @@ def _setup(context):
                 _namespace_params(planner_yaml, "scan_planner_node", {
                     **common,
                     "fsm.navi_mode": navi_mode,
-                    "manager.reference_path_tracking": _as_bool(value("reference_path_tracking")),
+                    **tracking_overrides,
                     "grid_map.sensor_type": "lidar",
                     "grid_map.frame_id": planning_frame,
                     # adapter 已把云与射线原点转换到规划系，且外参已在 TF 中体现。
@@ -230,8 +237,8 @@ def generate_launch_description():
                               description="navi_mode=2 的航点参数 YAML（机体参考中心 XYZ）"),
         DeclareLaunchArgument("reference_path_file", default_value="",
                               description="navi_mode=3 可选参考路线 YAML（地面 z）；留空仅接收外部 Path"),
-        DeclareLaunchArgument("reference_path_tracking", default_value="true",
-                              description="Mode3 全局参考贴合：true 启用参考段初始化与贴合代价，false 恢复原局部规划"),
+        DeclareLaunchArgument("reference_path_tracking", default_value="",
+                              description="留空跟随 YAML；true 启用 Mode3 参考段初始化与贴合代价，false 恢复原局部规划"),
         DeclareLaunchArgument("planning_frame", default_value="odom"),
         DeclareLaunchArgument("task_frame", default_value="map"),
         DeclareLaunchArgument("body_frame", default_value="base_footprint"),

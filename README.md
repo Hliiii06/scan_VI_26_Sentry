@@ -143,12 +143,21 @@ Mode 3 的局部轨迹默认沿当前青色全局参考段采样初始化，并�
 软约束；时间细化阶段保持已经避障成功的局部形状，避免重新拉回障碍物中。
 这样减少无障碍时红黄局部轨迹切弯、绕大弧的问题。参考段保持原有
 顺序和 Z 高度形状；主要优化仍调整 XY，碰撞检查与运动约束继续生效，遇障允许偏离。
-实车 `sentry_scan_shadow.launch.py` 提供 `reference_path_tracking:=true/false`（默认 true），
-覆盖 YAML 中的 `manager.reference_path_tracking`；false 同时关闭参考段初始化与新增贴合代价，
-恢复原来的局部规划。直接启动规划节点时仍可通过 YAML 设置该参数。
+实车 `sentry_scan_shadow.launch.py` 的 `reference_path_tracking` 默认留空，跟随 YAML 中的
+`manager.reference_path_tracking`。显式传 `reference_path_tracking:=true/false` 时才覆盖 YAML；
+false 同时关闭参考段初始化与新增贴合代价，恢复原来的局部规划。启动日志打印 YAML 路径、
+开关来源，以及 C++ 实际读取的开关值。修改配置后需重启 launch，重新编译不会改变正在运行的节点。
+可用 `ros2 param get /sentry_scan/scan_planner_node manager.reference_path_tracking` 检查参数，
+并以本次启动日志为准：当前开关在启动时缓存，不支持运行中通过 `ros2 param set` 切换。
 `optimization.lambda_reference_path` 是独立的贴合权重，越大越倾向于
 贴合参考，0 仅关闭该代价（仍沿参考初始化）。它不同于细化阶段的 `lambda_fitness`。
 这些参数在启动时读取，修改后需重启节点；贴合是软约束，不保证逐个精确经过航点。
+
+局部初始化在旧轨迹过期时回退到多项式，拒绝非有限或退化采样，并限制采样尝试次数及
+初始点数（最多 512），避免空轨迹尾部越界、无限重采样或后续稠密矩阵分配失控。
+规划状态机发布 `planning/heartbeat`；实车跟踪器配置 `require_planner_heartbeat: true`、
+`planner_heartbeat_timeout: 0.5`。规划回调卡住或进程退出、心跳超时时，即使里程计仍正常，
+跟踪器也会输出零速度并遗忘旧轨迹。心跳恢复后仍需新轨迹才会继续运动。
 
 标定参数在 `src/sentry_scan_adapter_cpp/config/shadow_contract.yaml`：
 `sensor_pose_offset_xyz` / `sensor_pose_rotation_xyzw` 来自 Super-LIO 的
@@ -234,8 +243,8 @@ ros2 topic echo /sentry_scan/goal_point --field pose.position
 ## 6. 安全与停车条件
 
 - 当前 launch 默认向 `/cmd_vel` 输出；启动日志会打印实际输出话题。需要只看候选速度时显式设置 `controller_cmdvel_topic:=cmd_vel_candidate`。
-- 本副本**没有**软件限幅/默认拒发/超时归零；安全完全依赖：① 单一速度源检查；
-  ② 安全员守急停；③ 现场实测过的 MCU 看门狗。
+- 闭环跟踪器执行速度限幅，里程计超时以及实车配置下的规划器心跳超时会归零并清除旧轨迹；
+  本副本没有独立的命令闸门，仍需要单一速度源检查、现场急停和 MCU 看门狗。
 - 接管前必须现场实测（不可引用仿真值）：
   1. 急停方式的停车时间；
   2. **MCU 在速度停发后多久归零**；

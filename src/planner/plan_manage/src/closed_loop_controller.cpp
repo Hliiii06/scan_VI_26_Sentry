@@ -55,6 +55,10 @@ public:
     future_time_tolerance_ = declare_parameter<double>("future_time_tolerance", 0.05);
     allow_missing_start_time_ = declare_parameter<bool>("allow_missing_start_time", false);
     require_task_authorization_ = declare_parameter<bool>("require_task_authorization", true);
+    require_planner_heartbeat_ = declare_parameter<bool>("require_planner_heartbeat", false);
+    planner_heartbeat_timeout_ = declare_parameter<double>("planner_heartbeat_timeout", 0.5);
+    if (!std::isfinite(planner_heartbeat_timeout_) || planner_heartbeat_timeout_ <= 0.0)
+      throw std::runtime_error("planner_heartbeat_timeout must be finite and positive");
     // 影子接入：不透传 yaw 候选（MCU 保留朝向所有权）。默认 true 保持仿真行为不变，
     // 也不把 wz 偷塞进 linear.z —— 只是把 angular.z 置零。
     yaw_candidate_enabled_ = declare_parameter<bool>("yaw_candidate_enabled", true);
@@ -82,6 +86,14 @@ public:
         "planning/task_active", rclcpp::QoS(1).reliable().transient_local(),
         std::bind(&ClosedLoopController::taskActiveCallback, this, std::placeholders::_1));
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
+    planner_heartbeat_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "planning/heartbeat", 10, [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
+          if (msg->data)
+          {
+            last_planner_heartbeat_ = now();
+            have_planner_heartbeat_ = true;
+          }
+        });
     execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
     cmd_timer_ = create_wall_timer(std::chrono::milliseconds(10),
                                    std::bind(&ClosedLoopController::cmdCallback, this));
@@ -384,6 +396,19 @@ private:
   {
     const auto current_time = now();
 
+    if (require_planner_heartbeat_ &&
+        (!have_planner_heartbeat_ ||
+         (current_time - last_planner_heartbeat_).seconds() < 0.0 ||
+         (current_time - last_planner_heartbeat_).seconds() > planner_heartbeat_timeout_))
+    {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                          "Planner heartbeat missing or stale; stopping and clearing trajectory");
+      clearTrajectory("planner heartbeat stale");
+      publishExecutionFrozen(false);
+      publishStop();
+      return;
+    }
+
     if (!receive_traj_ || !have_odom_)
     {
       publishExecutionFrozen(false);
@@ -466,6 +491,10 @@ private:
   }
 
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr planner_heartbeat_sub_;
+  bool require_planner_heartbeat_{false}, have_planner_heartbeat_{false};
+  double planner_heartbeat_timeout_{0.5};
+  rclcpp::Time last_planner_heartbeat_{0, 0, RCL_ROS_TIME};
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr execution_frozen_pub_;
   rclcpp::Subscription<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;

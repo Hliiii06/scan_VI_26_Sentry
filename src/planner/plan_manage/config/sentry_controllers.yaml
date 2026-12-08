@@ -23,6 +23,9 @@
 
     # 里程计新鲜度：超过该时间没有新 odom 立即停车并遗忘旧轨迹。
     odom_timeout: 0.5
+    # 规划器回调卡住或进程退出时，不继续跟踪最后一条旧轨迹。
+    require_planner_heartbeat: true
+    planner_heartbeat_timeout: 0.5
     # 收到新轨迹时允许用消息 start_time 对齐的最大提前量。
     start_time_align_limit: 0.5
 

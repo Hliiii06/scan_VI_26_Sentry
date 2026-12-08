@@ -188,7 +188,8 @@ def test_super_lio_frames_velocity_and_cloud_pairing(driver):
     assert driver.clouds[-1].header.frame_id == "odom"
 
 
-def test_super_lio_mode3_produces_control_commands(driver):
+@pytest.mark.parametrize("stall_planner", [False, True])
+def test_super_lio_mode3_produces_control_commands(driver, stall_planner):
     driver.adapter()
     config = Path(get_package_share_directory("scan_planner")) / "config/sentry_planner.yaml"
     params = yaml.safe_load(config.read_text())["/sentry_sim/scan_planner_node"]["ros__parameters"]
@@ -201,7 +202,9 @@ def test_super_lio_mode3_produces_control_commands(driver):
     driver.start("scan_planner", "scan_planner_node", ["--params-file", str(config)])
     driver.start("sentry_scan_adapter_cpp", "task_adapter")
     # Relative cmd_vel stays under this test's private namespace; no chassis topic is used.
-    driver.start("scan_planner", "closed_loop_controller", ["-p", "yaw_candidate_enabled:=false"])
+    driver.start("scan_planner", "closed_loop_controller", [
+        "-p", "yaw_candidate_enabled:=false", "-p", "require_planner_heartbeat:=true",
+        "-p", "planner_heartbeat_timeout:=0.25"])
     trajectories, commands = [], []
     driver.node.create_subscription(Bspline, "planning/bspline", trajectories.append, 10)
     driver.node.create_subscription(Twist, "cmd_vel", commands.append, 20)
@@ -221,6 +224,21 @@ def test_super_lio_mode3_produces_control_commands(driver):
     driver.wait(lambda: trajectories and any(abs(c.linear.x) > 0.01 for c in commands),
                 feed=driver.feed)
     assert all(c.angular.z == 0.0 and c.linear.z == 0.0 for c in commands)
+    if stall_planner:
+        planner = driver.processes[1]
+        os.kill(planner.pid, signal.SIGSTOP)
+        try:
+            # The adapter and odometry stay healthy while the planner executor is frozen.
+            for _ in range(6):
+                driver.feed()
+                driver.spin(0.08)
+            commands.clear()
+            driver.feed()
+            driver.spin(0.1)
+            assert commands and all(c.linear.x == c.linear.y == c.angular.z == 0.0 for c in commands)
+            assert driver.health[-1].status[0].level == DiagnosticStatus.OK
+        finally:
+            os.kill(planner.pid, signal.SIGCONT)
 
 
 def test_unpaired_cloud_expires_and_new_pair_recovers(driver):

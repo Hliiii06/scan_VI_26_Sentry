@@ -19,7 +19,7 @@ int main(int argc, char **argv)
   }
   catch (const std::exception &error)
   {
-    RCLCPP_FATAL(node->get_logger(), "Failed to initialize SCAN-Planner: %s", error.what());
+    RCLCPP_FATAL(node->get_logger(), "SCAN-Planner stopped after an exception: %s", error.what());
     rclcpp::shutdown();
     return 1;
   }

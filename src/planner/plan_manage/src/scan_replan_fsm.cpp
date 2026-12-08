@@ -85,6 +85,8 @@ namespace scan_planner
     planner_manager_.reset(new SCANPlannerManager);
     planner_manager_->initPlanModules(node_, visualization_);
 
+    planner_heartbeat_pub_ = node_->create_publisher<std_msgs::msg::Bool>("planning/heartbeat", 10);
+
     /* callback */
     exec_timer_ = node_->create_wall_timer(std::chrono::milliseconds(10),
                                            std::bind(&SCANReplanFSM::execFSMCallback, this));
@@ -667,6 +669,10 @@ namespace scan_planner
 
   void SCANReplanFSM::execFSMCallback()
   {
+    // Same executor as planning: a blocked planning callback also stops this heartbeat.
+    std_msgs::msg::Bool heartbeat;
+    heartbeat.data = true;
+    planner_heartbeat_pub_->publish(heartbeat);
     updateLocalTrajTimeFreeze();
 
     if (reset_requested_)

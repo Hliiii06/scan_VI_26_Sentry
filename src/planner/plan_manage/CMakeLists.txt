@@ -63,12 +63,22 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
   find_package(launch_testing_ament_cmake REQUIRED)
+  ament_add_gtest(test_local_initialization test/test_local_initialization.cpp src/planner_manager.cpp TIMEOUT 15)
+  target_include_directories(test_local_initialization PRIVATE include)
+  ament_target_dependencies(test_local_initialization ${scan_planner_dependencies})
+  target_link_libraries(test_local_initialization Eigen3::Eigen)
   ament_add_gtest(test_reference_path_utils test/test_reference_path_utils.cpp)
   target_include_directories(test_reference_path_utils PRIVATE include)
   ament_target_dependencies(test_reference_path_utils nav_msgs)
   target_link_libraries(test_reference_path_utils Eigen3::Eigen)
   set(_pytest_disable_plugin_autoload "$ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD}")
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "1")
+  ament_add_pytest_test(
+    test_planner_heartbeat
+    test/test_planner_heartbeat.py
+    PYTHON_EXECUTABLE /usr/bin/python3
+    TIMEOUT 30
+    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1)
   ament_add_pytest_test(
     test_controller_completion
     test/test_controller_completion.py
