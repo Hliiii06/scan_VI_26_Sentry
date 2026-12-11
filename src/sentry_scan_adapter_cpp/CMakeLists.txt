@@ -30,11 +30,11 @@ ament_target_dependencies(rm_input_adapter
 
 add_executable(task_adapter src/task_adapter_node.cpp)
 ament_target_dependencies(task_adapter
-  rclcpp geometry_msgs nav_msgs tf2 tf2_ros tf2_geometry_msgs)
+  rclcpp geometry_msgs nav_msgs scan_planner_msgs tf2 tf2_ros tf2_geometry_msgs)
 
 add_executable(reference_path_publisher src/reference_path_publisher_node.cpp)
 ament_target_dependencies(reference_path_publisher
-  rclcpp geometry_msgs nav_msgs)
+  rclcpp geometry_msgs nav_msgs scan_planner_msgs)
 
 install(TARGETS rm_input_adapter task_adapter reference_path_publisher
   DESTINATION lib/${PROJECT_NAME})
@@ -42,6 +42,10 @@ install(TARGETS rm_input_adapter task_adapter reference_path_publisher
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_typed_recovery test/test_typed_recovery.py
+    PYTHON_EXECUTABLE /usr/bin/python3
+    TIMEOUT 90
+    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1)
   ament_add_pytest_test(test_reference_tracking_launch test/test_reference_tracking_launch.py
     PYTHON_EXECUTABLE /usr/bin/python3
     TIMEOUT 30

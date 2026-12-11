@@ -9,7 +9,8 @@ import launch_testing
 import launch_testing.actions
 import pytest
 import rclpy
-from nav_msgs.msg import Odometry, Path
+from nav_msgs.msg import Odometry
+from scan_planner_msgs.msg import ReferencePath
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import (
     DurabilityPolicy,
@@ -71,7 +72,7 @@ class TestReferencePathPublisher(unittest.TestCase):
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
         subscription = node.create_subscription(
-            Path, "initial_path", received.append, path_qos
+            ReferencePath, "initial_path", received.append, path_qos
         )
         odom_publisher = node.create_publisher(
             Odometry, "body_pose", qos_profile_sensor_data
@@ -89,10 +90,10 @@ class TestReferencePathPublisher(unittest.TestCase):
                 odom_publisher.publish(Odometry())
                 executor.spin_once(timeout_sec=0.05)
             self.assertEqual(len(received), 1)
-            self.assertEqual(len(received[0].poses), 2)
-            self.assertEqual(received[0].header.frame_id, "world")
-            self.assertAlmostEqual(received[0].poses[-1].pose.position.x, 1.0)
-            self.assertAlmostEqual(received[0].poses[-1].pose.position.z, 0.5)
+            self.assertEqual(len(received[0].path.poses), 2)
+            self.assertEqual(received[0].path.header.frame_id, "world")
+            self.assertAlmostEqual(received[0].path.poses[-1].pose.position.x, 1.0)
+            self.assertAlmostEqual(received[0].path.poses[-1].pose.position.z, 0.5)
 
             deadline = time.monotonic() + 0.5
             while time.monotonic() < deadline:

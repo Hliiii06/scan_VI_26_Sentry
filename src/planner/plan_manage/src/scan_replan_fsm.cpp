@@ -1,5 +1,6 @@
 
 #include <plan_manage/scan_replan_fsm.h>
+#include <chrono>
 #include <plan_manage/reference_path_utils.h>
 #include <cmath>
 #include <limits>
@@ -45,6 +46,12 @@ namespace scan_planner
     emergency_time_ = load_parameter<double>(node_, "fsm.emergency_time", 1.0);
     enable_fail_safe_ = load_parameter<bool>(node_, "fsm.fail_safe", true);
     max_replan_fail_count_ = load_parameter<int>(node_, "fsm.max_replan_fail_count", 1000);
+    recovery_path_max_age_ = load_parameter<double>(node_, "fsm.recovery_path_max_age", 1.0);
+    recovery_odom_timeout_ = load_parameter<double>(node_, "fsm.recovery_odom_timeout", 0.5);
+    if (max_replan_fail_count_ < 1 || !std::isfinite(recovery_path_max_age_) ||
+        recovery_path_max_age_ <= 0.0 || !std::isfinite(recovery_odom_timeout_) || recovery_odom_timeout_ <= 0.0)
+      throw std::runtime_error("Failure limit and recovery freshness limits must be positive");
+    recovery_gate_.seed(static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count()));
     self_inflation_z_up_ = load_parameter<double>(node_, "grid_map.obstacles_inflation_z_up", 0.0);
     self_inflation_z_down_ = load_parameter<double>(node_, "grid_map.obstacles_inflation_z_down", 0.0);
     self_double_cylinder_radius_ = load_parameter<double>(node_, "grid_map.double_cylinder_radius", 0.0);
@@ -106,6 +113,8 @@ namespace scan_planner
     task_active_pub_ = node_->create_publisher<scan_planner_msgs::msg::TaskAuthorization>(
         "planning/task_active", rclcpp::QoS(1).reliable().transient_local());
     publishTaskActive(false);
+    recovery_status_pub_ = node_->create_publisher<scan_planner_msgs::msg::RecoveryStatus>(
+        "task/recovery_status", rclcpp::QoS(1).reliable().transient_local());
 
     bspline_pub_ = node_->create_publisher<scan_planner_msgs::msg::Bspline>("planning/bspline", 10);
     data_disp_pub_ = node_->create_publisher<scan_planner_msgs::msg::DataDisp>("planning/data_display", 100);
@@ -126,7 +135,7 @@ namespace scan_planner
           });
     }
     else if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
-      path_sub_ = node_->create_subscription<nav_msgs::msg::Path>(
+      path_sub_ = node_->create_subscription<scan_planner_msgs::msg::ReferencePath>(
           "initial_path", 1, std::bind(&SCANReplanFSM::pathCallback, this, std::placeholders::_1));
     else if (navi_mode_ == NAVI_MODE::PRESET_TARGET)
       RCLCPP_INFO(node_->get_logger(), "Preset waypoint mode will start after the first odometry message");
@@ -390,59 +399,157 @@ namespace scan_planner
     return false;
   }
 
-  void SCANReplanFSM::pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg)
+  void SCANReplanFSM::pathCallback(const scan_planner_msgs::msg::ReferencePath::ConstSharedPtr &msg)
   {
-    if (!msg || msg->poses.empty())
+    using Reference = scan_planner_msgs::msg::ReferencePath;
+    if (!msg || (msg->type != Reference::NORMAL && msg->type != Reference::RECOVERY) ||
+        (msg->type == Reference::NORMAL && msg->recovery_id != 0) ||
+        (msg->type == Reference::RECOVERY && !recovery_gate_.matches(msg->recovery_id)))
     {
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                           "Received empty initial_path; ignoring");
+                          "Ignoring invalid or unmatched ReferencePath type/recovery_id");
       return;
     }
-
-    if (!have_odom_)
+    if (recovery_gate_.waiting() && msg->type == Reference::NORMAL)
     {
-      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-                           "No odometry yet; ignoring initial_path");
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+                          "Recovery stop is latched; NORMAL path cannot authorize execution");
       return;
     }
-
+    const auto &path = msg->path;
+    if (!have_odom_ || path.header.frame_id != self_inflation_frame_id_ ||
+        rclcpp::Time(path.header.stamp).seconds() <= 0.0 ||
+        (rclcpp::Time(path.header.stamp) - node_->now()).seconds() > 0.05 ||
+        (msg->type == Reference::NORMAL && rclcpp::Time(path.header.stamp) <= normal_paths_after_))
+    {
+      RCLCPP_WARN(node_->get_logger(), "Ignoring path: no odometry, stale task input, or invalid planning frame/stamp");
+      return;
+    }
     std::vector<Eigen::Vector3d> waypoints;
-    std::string path_error;
-    // waypoint 加z高，做稀疏处理：目前设置为0.5m
-    if (!prepareReferenceWaypoints(*msg, body_height_, 0.5, waypoints, &path_error))
+    std::string error;
+    if (!prepareReferenceWaypoints(path, body_height_, 0.5, waypoints, &error))
     {
-      RCLCPP_WARN(node_->get_logger(), "Ignoring initial_path: %s", path_error.c_str());
+      RCLCPP_WARN(node_->get_logger(), "Ignoring path: %s", error.c_str());
+      return;
+    }
+    if (msg->type == Reference::RECOVERY)
+    {
+      recovery_waypoints_ = std::move(waypoints);
+      recovery_path_stamp_ = rclcpp::Time(path.header.stamp);
+      recovery_candidate_ready_ = true;
+      RCLCPP_INFO(node_->get_logger(), "RECOVERY %llu buffered; execution remains locked until local validation",
+                  static_cast<unsigned long long>(msg->recovery_id));
       return;
     }
 
+    // NORMAL preserves the existing 2Hz update behavior and current-trajectory handoff.
+    const bool retain = have_target_;
+    GlobalTrajData previous_global;
+    if (retain) previous_global = planner_manager_->global_data_;
+    const Eigen::Vector3d previous_end = retain ? end_pt_ : Eigen::Vector3d::Zero();
+    const Eigen::Vector3d previous_velocity = retain ? end_vel_ : Eigen::Vector3d::Zero();
+    const bool previous_new = have_new_target_, previous_trigger = trigger_;
+    if (!planGlobalTrajByWaypoints(waypoints))
+    {
+      if (retain) planner_manager_->global_data_ = previous_global;
+      end_pt_ = previous_end;
+      end_vel_ = previous_velocity;
+      have_target_ = retain;
+      have_new_target_ = previous_new;
+      trigger_ = previous_trigger;
+      RCLCPP_ERROR(node_->get_logger(), "Unable to build NORMAL reference; retaining existing task");
+      return;
+    }
+    mission_goal_ground_ = waypoints.back();
+    mission_goal_ground_.z() -= body_height_;
     trigger_ = true;
-    end_pt_ = waypoints.back();
-    // 生成全局轨迹并进行管理
-    bool success = planGlobalTrajByWaypoints(waypoints);
+    if (exec_state_ == WAIT_TARGET) changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
+    else if (exec_state_ == EXEC_TRAJ) changeFSMExecState(REPLAN_TRAJ, "TRIG");
+    // A route update neither grants execution nor clears a recovery latch/failure count.
+    RCLCPP_INFO(node_->get_logger(), "NORMAL reference path accepted");
+  }
 
+  void SCANReplanFSM::publishRecoveryStatus(uint8_t state, const std::string &reason)
+  {
+    scan_planner_msgs::msg::RecoveryStatus msg;
+    msg.header.stamp = node_->now();
+    msg.header.frame_id = self_inflation_frame_id_;
+    msg.state = state;
+    msg.recovery_id = recovery_gate_.id();
+    msg.current_body_pose.position.x = odom_pos_.x();
+    msg.current_body_pose.position.y = odom_pos_.y();
+    msg.current_body_pose.position.z = odom_pos_.z();
+    msg.current_body_pose.orientation.x = odom_orient_.x();
+    msg.current_body_pose.orientation.y = odom_orient_.y();
+    msg.current_body_pose.orientation.z = odom_orient_.z();
+    msg.current_body_pose.orientation.w = odom_orient_.w();
+    msg.goal_ground.x = mission_goal_ground_.x();
+    msg.goal_ground.y = mission_goal_ground_.y();
+    msg.goal_ground.z = mission_goal_ground_.z();
+    msg.body_height = body_height_;
+    msg.reason = reason;
+    recovery_status_pub_->publish(msg);
+  }
+
+  void SCANReplanFSM::tryRecoveryCandidate()
+  {
+    if (!recovery_gate_.waiting() || !recovery_candidate_ready_) return;
+    const double path_age = (node_->now() - recovery_path_stamp_).seconds();
+    if (path_age < -0.05 || path_age > recovery_path_max_age_)
+    {
+      recovery_candidate_ready_ = false;
+      RCLCPP_WARN(node_->get_logger(), "RECOVERY candidate expired while waiting; remaining stopped");
+      return;
+    }
+    const auto standstill = [&]() {
+      const double age = (node_->now() - last_odom_receive_time_).seconds();
+      return have_odom_ && age >= 0.0 && age <= recovery_odom_timeout_ && odom_vel_.norm() < 0.1;
+    };
+    if (!standstill() || !planner_manager_->grid_map_->hasCloudData()) return;
+
+    // Exactly one validation per received candidate; all attempted trajectories remain unpublished.
+    recovery_candidate_ready_ = false;
+    bool success = planGlobalTrajByWaypoints(recovery_waypoints_);
     if (success)
     {
-      /*** FSM ***/
-      if (exec_state_ == WAIT_TARGET)
-      {
-        changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
-      }
-      else if (exec_state_ == EXEC_TRAJ)
-      {
-        changeFSMExecState(REPLAN_TRAJ, "TRIG");
-      }
-
-      publishTaskActive(true);
-      RCLCPP_INFO(node_->get_logger(), "Reference path accepted");
+      start_pt_ = odom_pos_;
+      start_vel_ = odom_vel_;
+      start_acc_.setZero();
+      validating_recovery_ = true;
+      success = callReboundReplan(true, false);
+      if (!success) success = callReboundReplan(true, true);
+      validating_recovery_ = false;
     }
-    else
+    const double validated_path_age = (node_->now() - recovery_path_stamp_).seconds();
+    if (!success || !standstill() || reset_requested_ ||
+        validated_path_age < -0.05 || validated_path_age > recovery_path_max_age_)
     {
-      RCLCPP_ERROR(node_->get_logger(), "Unable to generate global trajectory from reference path");
+      have_target_ = false;
+      trigger_ = false;
+      RCLCPP_WARN(node_->get_logger(), "RECOVERY local validation failed; remaining locked for id=%llu",
+                  static_cast<unsigned long long>(recovery_gate_.id()));
+      return;
     }
+    const auto id = recovery_gate_.id();
+    if (!recovery_gate_.resolve(id)) return;
+    mission_goal_ground_ = recovery_waypoints_.back();
+    mission_goal_ground_.z() -= body_height_;
+    recovery_waypoints_.clear();
+    normal_paths_after_ = node_->now();  // Drop NORMAL messages queued before this recovery committed.
+    need_hover_stop_ = false;
+    have_target_ = true;
+    trigger_ = true;
+    replan_fail_count_ = 0;
+    publishTaskActive(true);
+    publishLocalTrajectory();
+    changeFSMExecState(EXEC_TRAJ, "RECOVERY_VALIDATED");
+    flag_escape_emergency_ = true;
+    publishRecoveryStatus(scan_planner_msgs::msg::RecoveryStatus::RESUMED, "Local recovery trajectory validated");
   }
 
   void SCANReplanFSM::odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg)
   {
+    last_odom_receive_time_ = node_->now();
     odom_pos_(0) = msg->pose.pose.position.x;
     odom_pos_(1) = msg->pose.pose.position.y;
     odom_pos_(2) = msg->pose.pose.position.z;
@@ -486,8 +593,7 @@ namespace scan_planner
 
   void SCANReplanFSM::publishTaskActive(bool active)
   {
-    if (task_active_ == active && !active)
-      return;  // 已处于未授权状态时不必重复发布
+    // Revocation also advances the cutoff when an already-stopped task becomes latched.
     if (active)
       ++task_counter_;   // 新任务：编号自增，执行端据此拒绝延迟到达的旧授权
     task_active_ = active;
@@ -510,6 +616,12 @@ namespace scan_planner
 
   void SCANReplanFSM::resetTask()
   {
+    if (recovery_gate_.waiting())
+      publishRecoveryStatus(scan_planner_msgs::msg::RecoveryStatus::CANCELLED, "Task reset");
+    recovery_gate_.cancel();
+    recovery_candidate_ready_ = false;
+    recovery_waypoints_.clear();
+    normal_paths_after_ = node_->now();
     // 取消任务：清除目标与已规划轨迹的时间基准，回到 WAIT_TARGET。
     // 之后 FSM 不再发布任何 Bspline，跟踪器也就没有可执行的东西。
     have_target_ = false;
@@ -643,6 +755,12 @@ namespace scan_planner
 
   void SCANReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call)
   {
+    if (new_state == EMERGENCY_STOP && navi_mode_ == NAVI_MODE::REFERENCE_PATH)
+    {
+      if (exec_state_ != EMERGENCY_STOP) flag_escape_emergency_ = true;
+      publishTaskActive(false);
+    }
+
 
     if (new_state == exec_state_)
       continuously_called_times_++;
@@ -724,7 +842,13 @@ namespace scan_planner
     case GEN_NEW_TRAJ:
     {
       // 先尝试能否衔接上之前轨迹的速度以及加速度，以让运动平滑
-      setStartStateFromOdomOrCurrentTraj();
+      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !task_active_)
+      {
+        start_pt_ = odom_pos_;
+        start_vel_ = odom_vel_;
+        start_acc_.setZero();
+      }
+      else setStartStateFromOdomOrCurrentTraj();
 
       // Eigen::Vector3d rot_x = odom_orient_.toRotationMatrix().block(0, 0, 3, 1);
       // start_yaw_(0)         = atan2(rot_x(1), rot_x(0));
@@ -742,6 +866,7 @@ namespace scan_planner
       {
 
         replan_fail_count_ = 0;
+        if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !task_active_) publishTaskActive(true);
         changeFSMExecState(EXEC_TRAJ, "FSM");
         flag_escape_emergency_ = true;
       }
@@ -759,6 +884,7 @@ namespace scan_planner
       if (planFromCurrentTraj())
       {
         replan_fail_count_ = 0;
+        if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !task_active_) publishTaskActive(true);
         changeFSMExecState(EXEC_TRAJ, "FSM");
       }
       else
@@ -841,6 +967,20 @@ namespace scan_planner
 
     case EMERGENCY_STOP:
     {
+      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
+      {
+        if (flag_escape_emergency_)
+        {
+          // The controller already holds zero under revoked authorization. Do not queue a hold
+          // spline that could arrive after the future recovery trajectory is authorized.
+          planner_manager_->EmergencyStop(odom_pos_);
+          flag_escape_emergency_ = false;
+        }
+        else if (recovery_gate_.waiting()) tryRecoveryCandidate();
+        else if (enable_fail_safe_ && !need_hover_stop_ && odom_vel_.norm() < 0.1)
+          changeFSMExecState(GEN_NEW_TRAJ, "TEMPORARY_STOP_RETRY");
+        break;
+      }
 
       if (flag_escape_emergency_) // Avoiding repeated calls
       {
@@ -881,7 +1021,21 @@ namespace scan_planner
       replan_fail_count_ = 0;
       need_hover_stop_ = true;
       flag_escape_emergency_ = true;
+      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
+      {
+        if (!recovery_gate_.begin()) return;
+        recovery_candidate_ready_ = false;
+        recovery_waypoints_.clear();
+        have_target_ = false;
+        trigger_ = false;
+      }
       changeFSMExecState(EMERGENCY_STOP, "finishProcess");
+      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
+      {
+        publishRecoveryStatus(scan_planner_msgs::msg::RecoveryStatus::REQUIRED, "Local replan failure limit reached");
+        RCLCPP_WARN(node_->get_logger(), "Recovery stop latched, recovery_id=%llu",
+                    static_cast<unsigned long long>(recovery_gate_.id()));
+      }
     }
   }
 
@@ -990,7 +1144,9 @@ namespace scan_planner
     LocalTrajData *info = &planner_manager_->local_data_;
     auto map = planner_manager_->grid_map_;
 
-    if (exec_state_ == WAIT_TARGET || info->start_time_.seconds() < 1e-5)
+    if (exec_state_ == WAIT_TARGET ||
+        (navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
+         (recovery_gate_.waiting() || exec_state_ == EMERGENCY_STOP)) || info->start_time_.seconds() < 1e-5)
       return;
 
     /* ---------- check trajectory ---------- */
@@ -1033,6 +1189,7 @@ namespace scan_planner
   // 第一层，第一个flag被强制设为true
   bool SCANReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
   {
+    if (recovery_gate_.waiting() && !validating_recovery_) return false;
     // 获得向前进行局部B样条优化的一个局部目标点
     getLocalTarget();
 
@@ -1042,9 +1199,12 @@ namespace scan_planner
 
     cout << "final_plan_success=" << plan_success << endl;
 
-    if (plan_success)
-    {
+    if (plan_success && !recovery_gate_.waiting()) publishLocalTrajectory();
+    return plan_success;
+  }
 
+  void SCANReplanFSM::publishLocalTrajectory()
+  {
       auto info = &planner_manager_->local_data_;
 
       /* publish traj */
@@ -1074,9 +1234,6 @@ namespace scan_planner
       bspline_pub_->publish(bspline);
 
       visualization_->displayOptimalTraj(info->position_traj_, 0);
-    }
-
-    return plan_success;
   }
 
   bool SCANReplanFSM::callEmergencyStop(Eigen::Vector3d stop_pos)

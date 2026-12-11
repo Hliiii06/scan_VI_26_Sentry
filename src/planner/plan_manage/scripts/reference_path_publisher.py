@@ -6,6 +6,7 @@ import math
 import rclpy
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry, Path
+from scan_planner_msgs.msg import ReferencePath
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import (
@@ -60,7 +61,7 @@ class ReferencePathPublisher(Node):
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
-        self.path_publisher = self.create_publisher(Path, "initial_path", path_qos)
+        self.path_publisher = self.create_publisher(ReferencePath, "initial_path", path_qos)
         self.odom_subscription = self.create_subscription(
             Odometry, "body_pose", self.odom_callback, qos_profile_sensor_data
         )
@@ -87,7 +88,7 @@ class ReferencePathPublisher(Node):
         message = build_path_message(
             self.waypoints, self.frame_id, self.get_clock().now().to_msg()
         )
-        self.path_publisher.publish(message)
+        self.path_publisher.publish(ReferencePath(type=ReferencePath.NORMAL, path=message))
         self.published = True
         self.timer.cancel()
         self.get_logger().info(

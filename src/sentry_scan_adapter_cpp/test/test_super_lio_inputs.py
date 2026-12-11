@@ -14,7 +14,7 @@ from nav_msgs.msg import Odometry, Path as NavPath
 import pytest
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
-from scan_planner_msgs.msg import Bspline
+from scan_planner_msgs.msg import Bspline, ReferencePath
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
 from std_msgs.msg import Header
@@ -208,7 +208,7 @@ def test_super_lio_mode3_produces_control_commands(driver, stall_planner):
     trajectories, commands = [], []
     driver.node.create_subscription(Bspline, "planning/bspline", trajectories.append, 10)
     driver.node.create_subscription(Twist, "cmd_vel", commands.append, 20)
-    path_pub = driver.node.create_publisher(NavPath, "task/path_in", 1)
+    path_pub = driver.node.create_publisher(ReferencePath, "task/path_in", 1)
     driver.wait(lambda: path_pub.get_subscription_count() and driver.health and
                 driver.health[-1].status[0].level == DiagnosticStatus.OK, feed=driver.feed)
     path = NavPath()
@@ -220,7 +220,7 @@ def test_super_lio_mode3_produces_control_commands(driver, stall_planner):
         pose.pose.position.x = x
         pose.pose.orientation.w = 1.0
         path.poses.append(pose)
-    path_pub.publish(path)
+    path_pub.publish(ReferencePath(type=ReferencePath.NORMAL, path=path))
     driver.wait(lambda: trajectories and any(abs(c.linear.x) > 0.01 for c in commands),
                 feed=driver.feed)
     assert all(c.angular.z == 0.0 and c.linear.z == 0.0 for c in commands)

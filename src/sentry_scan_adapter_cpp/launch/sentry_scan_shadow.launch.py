@@ -4,7 +4,8 @@ Super-LIO 位姿、速度、点云 → rm_input_adapter → body_pose / sensor_p
     → scan_planner_node → planning/bspline → closed_loop_controller
     → controller_cmdvel_topic（默认 /cmd_vel，对接上游 UART 的 twist_topic）。
 
-目标/Path 经 task_adapter 从消息坐标系转换到规划系（默认 odom）。
+目标/ReferencePath 经 task_adapter 转换到规划系（默认 odom），保留 NORMAL/RECOVERY 和恢复编号。
+Mode3 正常接收全局周期更新；失败达上限后锁存停车，匹配 RECOVERY 验证通过才恢复执行。
 Mode 2 航点直接使用规划系坐标；Mode 3 默认接收外部 Path，显式给出
 reference_path_file 时才启动 YAML 路线发布器，周期输入持续触发重规划。
 

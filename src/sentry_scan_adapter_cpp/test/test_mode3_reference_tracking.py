@@ -9,7 +9,7 @@ from nav_msgs.msg import Path as NavPath
 import numpy as np
 import pytest
 from rclpy.qos import qos_profile_sensor_data
-from scan_planner_msgs.msg import Bspline
+from scan_planner_msgs.msg import Bspline, ReferencePath
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
 from visualization_msgs.msg import Marker
 import yaml
@@ -58,7 +58,7 @@ def plan_reference(tmp_path, with_obstacle, reference_tracking=True):
         from sensor_msgs.msg import PointCloud2
         driver.node.create_subscription(PointCloud2, "grid_map/occupancy", occupancy.append,
                                         qos_profile_sensor_data)
-        path_pub = driver.node.create_publisher(NavPath, "initial_path", 1)
+        path_pub = driver.node.create_publisher(ReferencePath, "initial_path", 1)
         source = Path(get_package_share_directory("scan_planner")) / "config/sentry_planner.yaml"
         params = yaml.safe_load(source.read_text())["/sentry_sim/scan_planner_node"]["ros__parameters"]
         params.update({"fsm.navi_mode": 3, "grid_map.frame_id": "odom",
@@ -108,7 +108,7 @@ def plan_reference(tmp_path, with_obstacle, reference_tracking=True):
             pose.pose.position.x, pose.pose.position.y = float(x), float(y)
             pose.pose.orientation.w = 1.0
             path.poses.append(pose)
-        path_pub.publish(path)
+        path_pub.publish(ReferencePath(type=ReferencePath.NORMAL, path=path))
         driver.wait(lambda: trajectories and any(m.id == 0 and m.points for m in global_markers),
                     timeout=12.0, feed=feed)
         curve = sample_bspline(trajectories[0])

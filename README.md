@@ -137,7 +137,77 @@ ros2 launch sentry_scan_adapter_cpp sentry_scan_shadow.launch.py start_rviz:=tru
 
 Mode 3 接入全局规划时，沿用原有底盘输出等参数，增加 `navi_mode:=3`，省略
 `reference_path_file`。全局规划器向 `/sentry_scan/task/path_in` 周期发布
-`nav_msgs/msg/Path`；每帧仍触发重规划。上游 `/lio/path` 是已行驶轨迹，不是任务路径。
+`scan_planner_msgs/msg/ReferencePath`；内部 `/sentry_scan/initial_path` 也使用此类型。
+这是消息类型变更，旧的 `nav_msgs/msg/Path` 发布方需要更新。上游 `/lio/path` 是已行驶轨迹，
+不是任务路径。NORMAL 仍按原逻辑更新全局参考并触发局部重规划，包括内容相同的 2 Hz 更新；
+SCAN 未增加任何内部定时全局重规划，也未改变 `fsm.max_replan_fail_count` 默认值 1000。
+
+消息定义如下，`path` 内仍填写地面 z，SCAN 加一次 `body_height`：
+
+```text
+# scan_planner_msgs/msg/ReferencePath
+uint8 NORMAL=0
+uint8 RECOVERY=1
+uint8 type
+uint64 recovery_id
+nav_msgs/Path path
+```
+
+| 输入 | `type` / `recovery_id` | 行为 |
+|---|---|---|
+| 普通 2 Hz 更新 | NORMAL / 0 | 正常执行中立即更新参考，局部规划沿用旧轨迹当前期望状态衔接 |
+| 恢复候选 | RECOVERY / 本次失败编号 | 仅锁存停车期间、编号匹配时接受；规划验证成功后才恢复授权 |
+| 锁存期间的 NORMAL、旧编号或重复 RECOVERY | — | 不解除锁存，不发布运动轨迹 |
+
+普通临时急停仍可由本地恢复；临时急停期间的 NORMAL 可以更新参考，但不能直接授权执行。
+只有连续局部规划失败达到原有上限，才撤销授权、锁存停车，并发布一次
+`/sentry_scan/task/recovery_status`（`scan_planner_msgs/msg/RecoveryStatus`）。
+锁存保存在状态机之外，当前实现留在 EMERGENCY_STOP，不会经 WAIT_TARGET 被普通更新重新启动。
+该状态话题使用 reliable、transient_local、depth=1；全局订阅方应使用相同 QoS。
+
+| `RecoveryStatus.state` | 含义 | 全局端处理 |
+|---|---|---|
+| REQUIRED=1 | 局部失败达到上限，需要本次恢复 | 保存 `recovery_id`，针对本次失败重新计算候选，以 RECOVERY / 相同编号发布 |
+| RESUMED=2 | SCAN 已验证局部轨迹并恢复授权 | 同一任务切回 NORMAL / 0，后续更新必须沿用恢复后的路线 |
+| CANCELLED=3 | 等待恢复期间任务被 reset 取消 | 丢弃该恢复请求，停止该任务的路线发布 |
+
+状态消息的 `header.frame_id` 是规划系（实车默认 odom），`current_body_pose` 是实际车体位姿，
+`goal_ground` 是最近接受的未截短路线终点的地面坐标，`body_height` 是参考点高度，
+`reason` 说明事件原因。若全局在 map 中规划，应按状态时间戳转换坐标。
+恢复编号在每次失败时更新，reset 后不复用，节点启动使用系统时钟初始化序列。
+上限事件不严格等同于物理卡死，数值可行性失败也可能触发，应结合日志诊断。
+
+RECOVERY 先在 task_adapter 中按 `path` 的时间戳转换坐标，保留类型和编号。
+SCAN 保持锁存，等到里程计新鲜、反馈速度小于 0.1 m/s 后，从实际位置和速度规划局部轨迹。
+只有生成成功并通过现有局部规划检查后才发布新轨迹、恢复执行授权，随后反馈 RESUMED。
+失败候选不发布任何 B 样条，保持原编号等待下一条候选；每条候选最多验证一次，
+由全局的发布节奏提供新候选，不在本地加入定时恢复重试。
+`fsm.recovery_path_max_age` 默认 1.0 s，`fsm.recovery_odom_timeout` 默认 0.5 s；
+候选在等车停稳期间过期后需要重新发布。Path 和各 PoseStamped 请使用有效的新时间戳。
+恢复后的旧 RECOVERY 不再触发任务；恢复提交之前排队的 NORMAL 也不会覆盖新路线。
+
+全局发布方示例（由现有全局算法生成 `candidate_path`）：
+
+```python
+from scan_planner_msgs.msg import ReferencePath, RecoveryStatus
+from rclpy.qos import QoSProfile, DurabilityPolicy
+
+path_pub = node.create_publisher(ReferencePath, '/sentry_scan/task/path_in', 1)
+status_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+# 订阅 /sentry_scan/task/recovery_status，并在回调中保存本次恢复编号。
+# REQUIRED: 针对本次失败计算候选，使用 RECOVERY 和收到的 recovery_id。
+# RESUMED: 切回 NORMAL；CANCELLED: 停止当前任务。
+message = ReferencePath()
+message.type = ReferencePath.RECOVERY if recovering else ReferencePath.NORMAL
+message.recovery_id = pending_recovery_id if recovering else 0
+message.path = candidate_path  # 本帧全局规划结果，包含有效时间戳与坐标系
+path_pub.publish(message)
+```
+
+全局端应在确实处理本次失败并重新计算后标记 RECOVERY；仅把旧 Path 改标签不能代替重规划。
+本仓库实现 SCAN 接收端、状态反馈和示例路线发布器；外部全局节点需要依赖
+`scan_planner_msgs` 并按以上协议接入。示例路线发布器只发布 NORMAL，不会自行解除锁存。
+构建时选择 `scan_planner_msgs scan_planner sentry_scan_adapter_cpp`，全局端也须加载同一接口工作空间。
 
 Mode 3 的局部轨迹默认沿当前青色全局参考段采样初始化，并在初次优化中加入参考贴合
 软约束；时间细化阶段保持已经避障成功的局部形状，避免重新拉回障碍物中。

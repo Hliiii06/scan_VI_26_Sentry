@@ -9,6 +9,7 @@
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nav_msgs/msg/path.hpp>
+#include <scan_planner_msgs/msg/reference_path.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <tf2/exceptions.h>
 #include <tf2/time.h>
@@ -43,15 +44,15 @@ class TaskAdapter : public rclcpp::Node {
     goal_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(goal_out_topic_, 1);
     goal_3d_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(goal_3d_out_topic_, 1);
     auto latch = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
-    path_pub_ = create_publisher<nav_msgs::msg::Path>(path_out_topic_, latch);
+    path_pub_ = create_publisher<scan_planner_msgs::msg::ReferencePath>(path_out_topic_, latch);
     goal_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         goal_in_topic_, 1,
         [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { on_goal(msg, false); });
     goal_3d_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         goal_3d_in_topic_, 1,
         [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { on_goal(msg, true); });
-    path_sub_ = create_subscription<nav_msgs::msg::Path>(
-        path_in_topic_, 1, [this](nav_msgs::msg::Path::SharedPtr msg) { on_path(msg); });
+    path_sub_ = create_subscription<scan_planner_msgs::msg::ReferencePath>(
+        path_in_topic_, 1, [this](scan_planner_msgs::msg::ReferencePath::SharedPtr msg) { on_path(msg); });
 
     RCLCPP_WARN(get_logger(),
                 "Task adapter (C++) ready: RViz '%s' -> '%s', 3D '%s' -> '%s', '%s' -> '%s'; inputs are transformed "
@@ -200,7 +201,15 @@ class TaskAdapter : public rclcpp::Node {
   }
 
   // mode3 路径发布
-  void on_path(const nav_msgs::msg::Path::SharedPtr msg) {
+  void on_path(const scan_planner_msgs::msg::ReferencePath::SharedPtr envelope) {
+    using Reference = scan_planner_msgs::msg::ReferencePath;
+    if ((envelope->type != Reference::NORMAL && envelope->type != Reference::RECOVERY) ||
+        (envelope->type == Reference::NORMAL && envelope->recovery_id != 0) ||
+        (envelope->type == Reference::RECOVERY && envelope->recovery_id == 0)) {
+      RCLCPP_WARN(get_logger(), "path rejected: invalid type/recovery_id");
+      return;
+    }
+    const auto *msg = &envelope->path;
     // 检查是否有消息
     if (msg->poses.empty()) {
       RCLCPP_WARN(get_logger(), "path rejected: empty path");
@@ -222,16 +231,22 @@ class TaskAdapter : public rclcpp::Node {
       if (pose.header.frame_id.empty()) {
         pose.header = msg->header;
       }
-      if (!transform_pose("path pose", pose)) {
+      const auto &point = pose.pose.position;
+      if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z) ||
+          !stamp_ok("path pose", pose.header) || !transform_pose("path pose", pose)) {
         return;
       }
       out.poses.push_back(pose);
     }
 
     // 发布给SCAN的initial_path
-    path_pub_->publish(out);
+    Reference transformed;
+    transformed.type = envelope->type;
+    transformed.recovery_id = envelope->recovery_id;
+    transformed.path = std::move(out);
+    path_pub_->publish(transformed);
     RCLCPP_WARN(get_logger(), "path %s (%zu poses) -> %s", msg->header.frame_id.c_str(),
-                out.poses.size(), planning_frame_.c_str());
+                transformed.path.poses.size(), planning_frame_.c_str());
   }
 
   std::string planning_frame_, goal_in_topic_, goal_out_topic_, path_in_topic_, path_out_topic_;
@@ -239,9 +254,9 @@ class TaskAdapter : public rclcpp::Node {
   double tf_lookup_timeout_{}, tf_future_tolerance_{}, max_source_age_{}, max_future_stamp_{};
   bool empty_frame_is_planning_{};
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_, goal_3d_sub_;
-  rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
+  rclcpp::Subscription<scan_planner_msgs::msg::ReferencePath>::SharedPtr path_sub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goal_pub_, goal_3d_pub_;
-  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
+  rclcpp::Publisher<scan_planner_msgs::msg::ReferencePath>::SharedPtr path_pub_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
 };

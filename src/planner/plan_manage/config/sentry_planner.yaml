@@ -18,6 +18,9 @@
     fsm.emergency_time: 1.0
     fsm.fail_safe: true
     fsm.max_replan_fail_count: 1000
+    # Only applies to matching RECOVERY candidates; NORMAL planning triggers stay unchanged.
+    fsm.recovery_path_max_age: 1.0
+    fsm.recovery_odom_timeout: 0.5
 
     grid_map.resolution: 0.05
     grid_map.sliding_map_size_x: 5.0

@@ -19,6 +19,9 @@
 #include <scan_planner_msgs/msg/bspline.hpp>
 #include <scan_planner_msgs/msg/data_disp.hpp>
 #include <plan_manage/planner_manager.h>
+#include <plan_manage/recovery_gate.h>
+#include <scan_planner_msgs/msg/reference_path.hpp>
+#include <scan_planner_msgs/msg/recovery_status.hpp>
 #include <traj_utils/planning_visualization.h>
 
 using std::vector;
@@ -84,6 +87,14 @@ namespace scan_planner
     int continuously_called_times_{0};
     int replan_fail_count_{0};
     int max_replan_fail_count_{1000};
+    RecoveryGate recovery_gate_;
+    bool recovery_candidate_ready_{false}, validating_recovery_{false};
+    std::vector<Eigen::Vector3d> recovery_waypoints_;
+    Eigen::Vector3d mission_goal_ground_{Eigen::Vector3d::Zero()};
+    rclcpp::Time recovery_path_stamp_{0, 0, RCL_ROS_TIME};
+    rclcpp::Time last_odom_receive_time_{0, 0, RCL_ROS_TIME};
+    rclcpp::Time normal_paths_after_{0, 0, RCL_ROS_TIME};
+    double recovery_path_max_age_{1.0}, recovery_odom_timeout_{0.5};
     rclcpp::Time last_freeze_update_time_;
 
     Eigen::Vector3d odom_pos_, odom_vel_, odom_acc_; // odometry state
@@ -102,13 +113,14 @@ namespace scan_planner
     rclcpp::TimerBase::SharedPtr exec_timer_, safety_timer_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_, goal_3d_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
-    rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
+    rclcpp::Subscription<scan_planner_msgs::msg::ReferencePath>::SharedPtr path_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr go2_execution_frozen_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr reset_sub_;
     // 任务授权：取消后必须重新授权才允许执行。仅靠时间戳推断新旧任务不完整，
     // 因此增加显式信号；transient_local 保证后启动的执行端也能收到当前状态。
     rclcpp::Publisher<scan_planner_msgs::msg::TaskAuthorization>::SharedPtr task_active_pub_;
     bool task_active_{false};
+    rclcpp::Publisher<scan_planner_msgs::msg::RecoveryStatus>::SharedPtr recovery_status_pub_;
     uint32_t task_counter_{0};   // 每接受一个新任务自增，用于让执行端区分新旧授权
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr planner_heartbeat_pub_;
     rclcpp::Publisher<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_pub_;
@@ -133,6 +145,9 @@ namespace scan_planner
     bool adjustGlobalTargetIfOccupied();
     void getLocalTarget();
     void finishProcess();
+    void tryRecoveryCandidate();
+    void publishRecoveryStatus(uint8_t state, const std::string &reason);
+    void publishLocalTrajectory();
     void publishSelfInflationMarker();
     double getOdomYaw() const;
     double estimateYawFromSegment(const Eigen::Vector3d &from, const Eigen::Vector3d &to) const;
@@ -143,7 +158,7 @@ namespace scan_planner
     void checkCollisionCallback();
     void manualGoalCallback(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg,
                             bool use_message_height);
-    void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg);
+    void pathCallback(const scan_planner_msgs::msg::ReferencePath::ConstSharedPtr &msg);
     void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
     void go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
     void resetCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);

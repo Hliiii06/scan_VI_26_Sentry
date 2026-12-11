@@ -117,6 +117,28 @@ def test_completed_trajectory_stays_stopped_until_new_trajectory(tmp_path):
         commands.clear()
         send_trajectory(2.0, 2)
         wait(lambda: any(c.linear.x > 0.1 for c in commands))
+        # A recovery revocation also invalidates old in-flight splines after reauthorization.
+        revoked = TaskAuthorization(active=False, task_id=2)
+        revoked.header.stamp = node.get_clock().now().to_msg()
+        authorization_pub.publish(revoked)
+        spin(0.1)
+        commands.clear()
+        grant = TaskAuthorization(active=True, task_id=3)
+        grant.header.stamp = node.get_clock().now().to_msg()
+        authorization_pub.publish(grant)
+        old_trajectory.start_time = revoked.header.stamp
+        trajectory_pub.publish(old_trajectory)
+        spin(0.15)
+        assert stopped(), "Pre-stop packet drove the robot before the new recovery spline arrived"
+        send_trajectory(-1.0, 4)
+        wait(lambda: any(c.linear.x < -0.1 for c in commands))
+        # Fresh start time relative to completed trajectory, but older than the revocation.
+        old_trajectory.start_time = revoked.header.stamp
+        trajectory_pub.publish(old_trajectory)
+        spin(0.1)
+        commands.clear()
+        spin(0.1)
+        assert commands and all(c.linear.x < -0.1 for c in commands),             "A rejected pre-stop packet erased or replaced the recovery trajectory"
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGINT)

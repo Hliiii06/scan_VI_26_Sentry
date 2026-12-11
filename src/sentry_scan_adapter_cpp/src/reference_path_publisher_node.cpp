@@ -10,6 +10,7 @@
 
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
+#include <scan_planner_msgs/msg/reference_path.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 namespace sentry_scan_adapter_cpp {
@@ -25,7 +26,7 @@ class ReferencePathPublisher : public rclcpp::Node {
     start_s_ = now_s();
 
     auto path_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
-    path_pub_ = create_publisher<nav_msgs::msg::Path>("initial_path", path_qos);
+    path_pub_ = create_publisher<scan_planner_msgs::msg::ReferencePath>("initial_path", path_qos);
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
         "body_pose", 10, [this](nav_msgs::msg::Odometry::SharedPtr) { odom_seen_ = true; });
 
@@ -60,7 +61,9 @@ class ReferencePathPublisher : public rclcpp::Node {
       pose.pose.orientation.w = 1.0;
       path.poses.push_back(pose);
     }
-    path_pub_->publish(path);
+    scan_planner_msgs::msg::ReferencePath message;
+    message.path = std::move(path);
+    path_pub_->publish(message);
   }
 
   double now_s() { return get_clock()->now().seconds(); }
@@ -70,7 +73,7 @@ class ReferencePathPublisher : public rclcpp::Node {
   double publish_delay_sec_{}, publish_period_sec_{};
   bool odom_seen_{false};
   double start_s_{0.0};
-  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
+  rclcpp::Publisher<scan_planner_msgs::msg::ReferencePath>::SharedPtr path_pub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

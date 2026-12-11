@@ -174,10 +174,12 @@ private:
 
     if (!msg->active)
     {
+      const rclcpp::Time revoked_at(msg->header.stamp);
+      if (revoked_at > cancel_time_) cancel_time_ = revoked_at;
       // 规划端撤权：本地锁止到该编号，之后编号不大于它的授权一律不放行。
       if (msg->task_id > revoked_up_to_)
         revoked_up_to_ = msg->task_id;
-      if (task_active_)
+      if (task_active_ || receive_traj_)
       {
         task_active_ = false;
         clearTrajectory("task authorization revoked by planner");
@@ -259,6 +261,12 @@ private:
       return;
     }
 
+    if (receive_traj_ && start_time < accepted_traj_start_time_)
+    {
+      RCLCPP_WARN(get_logger(), "Ignoring out-of-order trajectory %lld", static_cast<long long>(msg->traj_id));
+      return;
+    }
+
     Eigen::MatrixXd points(3, msg->pos_pts.size());
     for (size_t i = 0; i < msg->pos_pts.size(); ++i)
     {
@@ -290,12 +298,7 @@ private:
       return;
     }
 
-    // 保存位置，速度，加速度的曲线样条
-    traj_ = {position, position.getDerivative()};
-    traj_.push_back(traj_[1].getDerivative());
-    traj_duration_ = duration;
-    traj_id_ = msg->traj_id;
-    last_update_time_ = now();
+    double candidate_exec_time = 0.0;
 
     // ---- 轨迹时间契约 ----
     // 与 FSM 的 local_data_.start_time_ 对齐：轨迹从 start_time 开始执行。三条规则：
@@ -310,10 +313,9 @@ private:
       if (cancel_time_.seconds() > 1e-5)
       {
         RCLCPP_WARN(get_logger(),
-                    "Rejecting trajectory %ld without start_time after a cancel: "
+                    "Rejecting trajectory %lld without start_time after a cancel: "
                     "cannot prove it belongs to a new task",
-                    static_cast<long long>(traj_id_));
-        clearTrajectory("trajectory without start_time received after a cancel");
+                    static_cast<long long>(msg->traj_id));
         return;
       }
       if (!allow_missing_start_time_)
@@ -326,45 +328,50 @@ private:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                            "Trajectory has no start_time; accepted at t=0 because "
                            "allow_missing_start_time is true");
-      exec_time_ = 0.0;
+      candidate_exec_time = 0.0;
     }
     else
     {
       if (cancel_time_.seconds() > 1e-5 && start_time <= cancel_time_)
       {
         RCLCPP_WARN(get_logger(),
-                    "Rejecting trajectory %ld published before the last cancel (start_time %.3f <= cancel %.3f)",
-                    static_cast<long long>(traj_id_), start_time.seconds(), cancel_time_.seconds());
-        clearTrajectory("stale trajectory from before the last cancel");
+                    "Rejecting trajectory %lld published before the last cancel (start_time %.3f <= cancel %.3f)",
+                    static_cast<long long>(msg->traj_id), start_time.seconds(), cancel_time_.seconds());
         return;
       }
       const double elapsed = (now() - start_time).seconds();
       if (elapsed > start_time_align_limit_)
       {
         RCLCPP_WARN(get_logger(),
-                    "Rejecting expired trajectory %ld: start_time is %.3fs old (limit %.3fs)",
-                    static_cast<long long>(traj_id_), elapsed, start_time_align_limit_);
-        clearTrajectory("expired trajectory");
+                    "Rejecting expired trajectory %lld: start_time is %.3fs old (limit %.3fs)",
+                    static_cast<long long>(msg->traj_id), elapsed, start_time_align_limit_);
         return;
       }
       if (elapsed < -future_time_tolerance_)
       {
         RCLCPP_WARN(get_logger(),
-                    "Rejecting trajectory %ld with start_time %.3fs in the future (tolerance %.3fs)",
-                    static_cast<long long>(traj_id_), -elapsed, future_time_tolerance_);
-        clearTrajectory("trajectory start_time is in the future");
+                    "Rejecting trajectory %lld with start_time %.3fs in the future (tolerance %.3fs)",
+                    static_cast<long long>(msg->traj_id), -elapsed, future_time_tolerance_);
         return;
       }
-      exec_time_ = std::clamp(elapsed, 0.0, traj_duration_);
+      candidate_exec_time = std::clamp(elapsed, 0.0, duration);
     }
+
+    // A rejected late packet must never overwrite or erase the valid recovery trajectory.
+    traj_ = {position, position.getDerivative()};
+    traj_.push_back(traj_[1].getDerivative());
+    traj_duration_ = duration;
+    traj_id_ = msg->traj_id;
+    last_update_time_ = now();
+    exec_time_ = candidate_exec_time;
 
     // hold 模式锁定接收轨迹瞬间的机身朝向。
     hold_yaw_ = odom_yaw_;
     have_hold_yaw_ = true;
     accepted_traj_start_time_ = start_time;
     receive_traj_ = true;
-    RCLCPP_INFO(get_logger(), "Received trajectory %ld, duration %.3fs, start at t=%.3fs",
-                static_cast<long long>(traj_id_), traj_duration_, exec_time_);
+    RCLCPP_INFO(get_logger(), "Received trajectory %lld, duration %.3fs, start at t=%.3fs",
+                static_cast<long long>(msg->traj_id), traj_duration_, exec_time_);
   }
 
   void odomCallback(const nav_msgs::msg::Odometry::ConstSharedPtr msg)
