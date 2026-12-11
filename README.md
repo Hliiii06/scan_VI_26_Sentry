@@ -209,6 +209,27 @@ path_pub.publish(message)
 `scan_planner_msgs` 并按以上协议接入。示例路线发布器只发布 NORMAL，不会自行解除锁存。
 构建时选择 `scan_planner_msgs scan_planner sentry_scan_adapter_cpp`，全局端也须加载同一接口工作空间。
 
+实车排查坡顶障碍与短距离换目标时，应区分以下数据：
+
+- `/goal_point` 白球显示收到的地面航点加 `body_height`；最后一球还可能被占据终点回退逻辑调整。
+  当前参考重建后会先删除上一批白球，避免航点数减少时残留旧编号。白球不是 B 样条控制点。
+- rebound/refine 的 z 梯度已锁定，A* 在 XY 中扩展、按起终点插值高度；随机中点只允许 XY 横向扰动。
+  固定 z 不等于验证地面支撑，原始 Path 的高度、全局多项式高度和实际坡面仍需对应。
+- `inflation_z_up/down` 决定障碍点沿 z 的膨胀范围，并不会因为 `robot_height` 非零就自动覆盖整车高度。
+  实车 launch 显式指定的薄 z 范围需要结合地面点处理和车体尺寸核对，不能据此假设机器人可越过障碍。
+- 短距离 rest-to-rest 初始化使用 `T=2*sqrt(d/a)`，长距离使用 `(d-v*v/a)/v+2*v/a`，在 `d=v*v/a` 处连续。
+  日志中的 `Need to reallocate time` 只是进入重分配；后续是否出现动态可行性/碰撞失败才决定能否发布。
+- 跟踪器限到 `max_vx=max_vy=0.5` 时，实车应把 `manager.max_vel`、`optimization.max_vel` 同步到 0.5。
+  这些参数在启动时读取；只降低输出限速不会改变轨迹的时间进度。
+
+需要保留坡顶复现数据时，可短时记录输入路线、实际位姿、执行轨迹、膨胀层与日志：
+
+```bash
+ros2 bag record -o slope_debug /sentry_scan/task/path_in /sentry_scan/body_pose \
+  /sentry_scan/planning/bspline /sentry_scan/goal_point \
+  /sentry_scan/grid_map/occupancy_inflate /sentry_scan/task/recovery_status /cmd_vel /rosout
+```
+
 Mode 3 的局部轨迹默认沿当前青色全局参考段采样初始化，并在初次优化中加入参考贴合
 软约束；时间细化阶段保持已经避障成功的局部形状，避免重新拉回障碍物中。
 这样减少无障碍时红黄局部轨迹切弯、绕大弧的问题。参考段保持原有

@@ -268,7 +268,12 @@ namespace scan_planner
         PolynomialTraj gl_traj;
 
         double dist = (start_pt - local_target_pt).norm();
-        double time = pow(pp_.max_vel_, 2) / pp_.max_acc_ > dist ? sqrt(dist / pp_.max_acc_) : (dist - pow(pp_.max_vel_, 2) / pp_.max_acc_) / pp_.max_vel_ + 2 * pp_.max_vel_ / pp_.max_acc_;
+        // Rest-to-rest triangular profile includes both acceleration and braking.
+        // Omitting 2 here halves short-segment duration and creates a discontinuity at v^2/a.
+        const double switching_distance = pp_.max_vel_ * pp_.max_vel_ / pp_.max_acc_;
+        const double time = dist < switching_distance
+            ? 2.0 * std::sqrt(dist / pp_.max_acc_)
+            : (dist - switching_distance) / pp_.max_vel_ + 2.0 * pp_.max_vel_ / pp_.max_acc_;
 
         // 第一次初始化时使用两点进行多项式
         if (!flag_randomPolyTraj)
@@ -279,12 +284,10 @@ namespace scan_planner
         {
           RCLCPP_INFO(node_->get_logger(), "开始尝试中点随机点");
           // 做插值
-          Eigen::Vector3d horizon_dir = ((start_pt - local_target_pt).cross(Eigen::Vector3d(0, 0, 1))).normalized();
-          Eigen::Vector3d vertical_dir = ((start_pt - local_target_pt).cross(horizon_dir)).normalized();
-          // 随失败次数增加逐渐向两边的震荡
-          Eigen::Vector3d random_inserted_pt = (start_pt + local_target_pt) / 2 +
-                                               (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * horizon_dir * 0.8 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989) +
-                                               (((double)rand()) / RAND_MAX - 0.5) * (start_pt - local_target_pt).norm() * vertical_dir * 0.4 * (-0.978 / (continuous_failures_count_ + 0.989) + 0.989);
+          // Ground-robot fallback perturbs XY only. Height is supplied by terrain/reference.
+          const Eigen::Vector3d random_inserted_pt = groundRandomMidpoint(
+              start_pt, local_target_pt, static_cast<double>(rand()) / RAND_MAX - 0.5,
+              continuous_failures_count_);
           Eigen::MatrixXd pos(3, 3);
           pos.col(0) = start_pt;
           pos.col(1) = random_inserted_pt;
@@ -471,7 +474,9 @@ namespace scan_planner
     bool flag_step_2_success = true;
     if (!pos.checkFeasibility(ratio, false))
     {
-      cout << "Need to reallocate time." << endl;
+      RCLCPP_INFO(node_->get_logger(),
+                  "Need to reallocate time: ratio=%.3f, dt=%.3f, start_speed=%.3f, target_distance=%.3f",
+                  ratio, ts, start_vel.norm(), (local_target_pt - start_pt).norm());
 
       Eigen::MatrixXd optimal_control_points;
       flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, ratio, ts, optimal_control_points);

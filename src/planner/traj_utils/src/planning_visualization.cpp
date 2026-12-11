@@ -135,6 +135,15 @@ namespace scan_planner
     }
   }
 
+  void PlanningVisualization::clearGoalPoints()
+  {
+    visualization_msgs::msg::Marker marker;
+    marker.header.frame_id = frameId("world");
+    marker.header.stamp = node_->now();
+    marker.action = visualization_msgs::msg::Marker::DELETEALL;
+    goal_point_pub->publish(marker);
+  }
+
   void PlanningVisualization::displayGoalPoint(Eigen::Vector3d goal_point, Eigen::Vector4d color, const double scale, int id)
   {
     visualization_msgs::msg::Marker sphere;

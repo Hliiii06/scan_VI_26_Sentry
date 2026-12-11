@@ -14,7 +14,7 @@
     fsm.navi_mode: 1
     fsm.thresh_replan: 1.0
     fsm.thresh_no_replan: 0.1
-    fsm.planning_horizon: 3.5
+    fsm.planning_horizon: 1.5
     fsm.emergency_time: 1.0
     fsm.fail_safe: true
     fsm.max_replan_fail_count: 1000
@@ -78,7 +78,7 @@
     # 轨迹约束。max_vel 取 MPPI 的 vx_max=1.0；SCAN 只有各向同性的 max_vel，
     # 不对 vx/vy 分别设限，横向限速由跟踪器 max_vy 承担。
     # max_acc 保持 SCAN 原值 0.5：RM 的 MPPI 加速度上限为 UNKNOWN，不臆造。
-    manager.max_vel: 1.0
+    manager.max_vel: 0.5
     manager.max_acc: 0.5
     manager.max_jerk: 4.0
     manager.control_points_distance: 0.2
@@ -94,6 +94,6 @@
     # 对青色参考的独立软约束：越大越贴合；绕障仍由膨胀地图及碰撞复查约束。
     optimization.lambda_reference_path: 1.0
     optimization.dist0: 0.2
-    optimization.max_vel: 1.0
+    optimization.max_vel: 0.5
     optimization.max_acc: 0.5
     optimization.order: 3

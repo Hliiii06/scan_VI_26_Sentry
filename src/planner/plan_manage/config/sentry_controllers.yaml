@@ -16,8 +16,8 @@
 
     kp_pos: 0.8
     kp_yaw: 1.5
-    max_vx: 1.0
-    max_vy: 1.0
+    max_vx: 0.5
+    max_vy: 0.5
     max_vyaw: 1.5
     finish_dist: 0.15
 

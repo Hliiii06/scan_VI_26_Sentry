@@ -263,12 +263,6 @@ namespace scan_planner
     end_pt_ = waypoints.back();
     std::vector<Eigen::Vector3d> reference_waypoints(waypoints.begin() + 1, waypoints.end());
 
-    // 可视化，Rviz里面的白色大球
-    for (size_t i = 0; i < waypoints.size(); i++)
-    {
-      visualization_->displayGoalPoint(waypoints[i], Eigen::Vector4d(0, 0.5, 0.5, 1), 0.3, i);
-    }
-
     bool success = planner_manager_->planGlobalTrajWaypoints(
         waypoints.front(),
         Eigen::Vector3d::Zero(),
@@ -285,6 +279,12 @@ namespace scan_planner
 
     if (!adjustGlobalTargetIfOccupied())
       return false;
+
+    // Publish only the current successfully-built reference. Old higher marker ids
+    // otherwise survive forever when a new Path has fewer waypoints.
+    visualization_->clearGoalPoints();
+    for (size_t i = 0; i < waypoints.size(); ++i)
+      visualization_->displayGoalPoint(waypoints[i], Eigen::Vector4d(0, 0.5, 0.5, 1), 0.3, i);
 
     // 可视化部分
     // 全局多项式轨迹：Rviz里面的青色轨迹，每隔0.1秒取一个点做显示

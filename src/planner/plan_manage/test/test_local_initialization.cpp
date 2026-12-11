@@ -32,6 +32,24 @@ TEST(InitialPolyline, RejectsInvalidGeometryAndExcessiveAllocation)
   EXPECT_TRUE(sampled.empty());
 }
 
+TEST(GroundInitialization, RandomMidpointNeverAddsVerticalAvoidance)
+{
+  const Eigen::Vector3d start(0, 0, 0.2), goal(2, 0, 1.2);
+  for (const int failures : {0, 1, 100})
+    for (const double noise : {-0.5, 0.0, 0.5})
+    {
+      const auto point = scan_planner::groundRandomMidpoint(start, goal, noise, failures);
+      EXPECT_TRUE(point.allFinite());
+      EXPECT_DOUBLE_EQ(point.z(), 0.7);
+      EXPECT_DOUBLE_EQ(point.x(), 1.0);
+    }
+  EXPECT_TRUE(scan_planner::groundRandomMidpoint(start, start, 0.5, 10).isApprox(start));
+  const auto vertical = scan_planner::groundRandomMidpoint(start, {0, 0, 1.2}, 0.5, 10);
+  EXPECT_TRUE(vertical.allFinite());
+  EXPECT_DOUBLE_EQ(vertical.x(), 0.0);
+  EXPECT_DOUBLE_EQ(vertical.y(), 0.0);
+}
+
 TEST(LocalInitialization, ExpiredTrajectoryUsesFreshPolynomialInsteadOfEmptyTail)
 {
   rclcpp::init(0, nullptr);
@@ -58,6 +76,49 @@ TEST(LocalInitialization, ExpiredTrajectoryUsesFreshPolynomialInsteadOfEmptyTail
     EXPECT_TRUE(manager.reboundReplan(start, zero, zero, goal, zero, false, false));
     EXPECT_TRUE(manager.local_data_.position_traj_.getControlPoint().allFinite());
     EXPECT_GT(manager.local_data_.duration_, 0.0);
+  }
+  rclcpp::shutdown();
+}
+
+TEST(LocalInitialization, ShortTargetsAndChangingHeadingRemainFeasible)
+{
+  rclcpp::init(0, nullptr);
+  {
+    rclcpp::NodeOptions options;
+    options.arguments({"--ros-args", "--params-file",
+        ament_index_cpp::get_package_share_directory("scan_planner") + "/config/sentry_planner.yaml"});
+    options.parameter_overrides({rclcpp::Parameter("manager.reference_path_tracking", false)});
+    auto node = std::make_shared<rclcpp::Node>("scan_planner_node", "/sentry_sim", options);
+    auto visualization = std::make_shared<scan_planner::PlanningVisualization>(node.get());
+    scan_planner::SCANPlannerManager manager;
+    manager.initPlanModules(node.get(), visualization);
+    const Eigen::Vector3d start(0, 0, 0.2), zero = Eigen::Vector3d::Zero();
+    for (const double distance : {0.5, 1.0, 1.2, 1.8, 2.0})
+    {
+      SCOPED_TRACE(distance);
+      const Eigen::Vector3d goal(distance, 0, 0.2);
+      const bool success = manager.reboundReplan(start, zero, zero, goal, zero, true, false);
+      EXPECT_TRUE(success);
+      if (!success) continue;
+      const auto &curve = manager.local_data_.position_traj_;
+      for (double t = 0; t <= manager.local_data_.duration_; t += 0.05)
+        EXPECT_NEAR(curve.evaluateDeBoorT(t).z(), start.z(), 1e-6);
+    }
+    // Requesting random initialization must not create a vertical obstacle-avoidance trajectory.
+    const bool randomized = manager.reboundReplan(start, zero, zero, {2, 0, 0.2}, zero, true, true);
+    EXPECT_TRUE(randomized);
+    if (randomized)
+    {
+      for (double t = 0; t <= manager.local_data_.duration_; t += 0.05)
+        EXPECT_NEAR(manager.local_data_.position_traj_.evaluateDeBoorT(t).z(), start.z(), 1e-8);
+    }
+    // Changing targets while moving must remain feasible both forward and behind the current heading.
+    for (const double direction : {-1.0, 1.0})
+    {
+      SCOPED_TRACE(direction);
+      EXPECT_TRUE(manager.reboundReplan(start, {0.5, 0, 0}, zero,
+                                       {direction, 0, 0.2}, zero, true, false));
+    }
   }
   rclcpp::shutdown();
 }
