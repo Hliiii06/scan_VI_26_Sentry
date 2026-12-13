@@ -24,8 +24,8 @@ namespace scan_planner
     if (!std::isfinite(lambda_reference_path_) || lambda_reference_path_ < 0.0)
       throw std::invalid_argument("optimization.lambda_reference_path must be finite and non-negative");
     dist0_ = get_double("optimization.dist0", -1.0);
-    max_vel_ = get_double("optimization.max_vel", -1.0);
-    max_acc_ = get_double("optimization.max_acc", -1.0);
+    max_vel_ = get_double("manager.max_vel", get_double("optimization.max_vel", -1.0));
+    max_acc_ = get_double("manager.max_acc", get_double("optimization.max_acc", -1.0));
     if (!node->has_parameter("optimization.order")) node->declare_parameter<int>("optimization.order", 3);
     order_ = static_cast<int>(node->get_parameter("optimization.order").as_int());
   }
@@ -520,204 +520,31 @@ namespace scan_planner
                                              Eigen::MatrixXd &gradient)
   {
 
-    //#define SECOND_DERIVATIVE_CONTINOUS
-
-#ifdef SECOND_DERIVATIVE_CONTINOUS
-
+    // XY speed and acceleration are vector limits. Z comes from the terrain profile.
     cost = 0.0;
-    double demarcation = 1.0; // 1m/s, 1m/s/s
-    double ar = 3 * demarcation, br = -3 * pow(demarcation, 2), cr = pow(demarcation, 3);
-    double al = ar, bl = -br, cl = cr;
-
-    /* abbreviation */
-    double ts, ts_inv2, ts_inv3;
-    ts = bspline_interval_;
-    ts_inv2 = 1 / ts / ts;
-    ts_inv3 = 1 / ts / ts / ts;
-
-    /* velocity feasibility */
-    for (int i = 0; i < q.cols() - 1; i++)
+    const double inv_dt = 1.0 / bspline_interval_;
+    const double inv_dt2 = inv_dt * inv_dt;
+    for (int i = 0; i + 1 < q.cols(); ++i)
     {
-      Eigen::Vector3d vi = (q.col(i + 1) - q.col(i)) / ts;
-
-      for (int j = 0; j < 3; j++)
-      {
-        if (vi(j) > max_vel_ + demarcation)
-        {
-          double diff = vi(j) - max_vel_;
-          cost += (ar * diff * diff + br * diff + cr) * ts_inv3; // multiply ts_inv3 to make vel and acc has similar magnitude
-
-          double grad = (2.0 * ar * diff + br) / ts * ts_inv3;
-          gradient(j, i + 0) += -grad;
-          gradient(j, i + 1) += grad;
-        }
-        else if (vi(j) > max_vel_)
-        {
-          double diff = vi(j) - max_vel_;
-          cost += pow(diff, 3) * ts_inv3;
-          ;
-
-          double grad = 3 * diff * diff / ts * ts_inv3;
-          ;
-          gradient(j, i + 0) += -grad;
-          gradient(j, i + 1) += grad;
-        }
-        else if (vi(j) < -(max_vel_ + demarcation))
-        {
-          double diff = vi(j) + max_vel_;
-          cost += (al * diff * diff + bl * diff + cl) * ts_inv3;
-
-          double grad = (2.0 * al * diff + bl) / ts * ts_inv3;
-          gradient(j, i + 0) += -grad;
-          gradient(j, i + 1) += grad;
-        }
-        else if (vi(j) < -max_vel_)
-        {
-          double diff = vi(j) + max_vel_;
-          cost += -pow(diff, 3) * ts_inv3;
-
-          double grad = -3 * diff * diff / ts * ts_inv3;
-          gradient(j, i + 0) += -grad;
-          gradient(j, i + 1) += grad;
-        }
-        else
-        {
-          /* nothing happened */
-        }
-      }
+      const Eigen::Vector2d v = (q.col(i + 1) - q.col(i)).head<2>() * inv_dt;
+      const double excess = v.norm() - max_vel_;
+      if (excess <= 0.0) continue;
+      cost += excess * excess * inv_dt2;
+      const Eigen::Vector2d g = 2.0 * excess * inv_dt2 * inv_dt * v.normalized();
+      gradient.col(i).head<2>() -= g;
+      gradient.col(i + 1).head<2>() += g;
     }
-
-    /* acceleration feasibility */
-    for (int i = 0; i < q.cols() - 2; i++)
+    for (int i = 0; i + 2 < q.cols(); ++i)
     {
-      Eigen::Vector3d ai = (q.col(i + 2) - 2 * q.col(i + 1) + q.col(i)) * ts_inv2;
-
-      for (int j = 0; j < 3; j++)
-      {
-        if (ai(j) > max_acc_ + demarcation)
-        {
-          double diff = ai(j) - max_acc_;
-          cost += ar * diff * diff + br * diff + cr;
-
-          double grad = (2.0 * ar * diff + br) * ts_inv2;
-          gradient(j, i + 0) += grad;
-          gradient(j, i + 1) += -2 * grad;
-          gradient(j, i + 2) += grad;
-        }
-        else if (ai(j) > max_acc_)
-        {
-          double diff = ai(j) - max_acc_;
-          cost += pow(diff, 3);
-
-          double grad = 3 * diff * diff * ts_inv2;
-          gradient(j, i + 0) += grad;
-          gradient(j, i + 1) += -2 * grad;
-          gradient(j, i + 2) += grad;
-        }
-        else if (ai(j) < -(max_acc_ + demarcation))
-        {
-          double diff = ai(j) + max_acc_;
-          cost += al * diff * diff + bl * diff + cl;
-
-          double grad = (2.0 * al * diff + bl) * ts_inv2;
-          gradient(j, i + 0) += grad;
-          gradient(j, i + 1) += -2 * grad;
-          gradient(j, i + 2) += grad;
-        }
-        else if (ai(j) < -max_acc_)
-        {
-          double diff = ai(j) + max_acc_;
-          cost += -pow(diff, 3);
-
-          double grad = -3 * diff * diff * ts_inv2;
-          gradient(j, i + 0) += grad;
-          gradient(j, i + 1) += -2 * grad;
-          gradient(j, i + 2) += grad;
-        }
-        else
-        {
-          /* nothing happened */
-        }
-      }
+      const Eigen::Vector2d a = (q.col(i + 2) - 2 * q.col(i + 1) + q.col(i)).head<2>() * inv_dt2;
+      const double excess = a.norm() - max_acc_;
+      if (excess <= 0.0) continue;
+      cost += excess * excess;
+      const Eigen::Vector2d g = 2.0 * excess * inv_dt2 * a.normalized();
+      gradient.col(i).head<2>() += g;
+      gradient.col(i + 1).head<2>() -= 2 * g;
+      gradient.col(i + 2).head<2>() += g;
     }
-
-#else
-
-    cost = 0.0;
-    /* abbreviation */
-    double ts, /*vm2, am2, */ ts_inv2;
-    // vm2 = max_vel_ * max_vel_;
-    // am2 = max_acc_ * max_acc_;
-
-    ts = bspline_interval_;
-    ts_inv2 = 1 / ts / ts;
-
-    /* velocity feasibility */
-    for (int i = 0; i < q.cols() - 1; i++)
-    {
-      Eigen::Vector3d vi = (q.col(i + 1) - q.col(i)) / ts;
-
-      //cout << "temp_v * vi=" ;
-      for (int j = 0; j < 3; j++)
-      {
-        if (vi(j) > max_vel_)
-        {
-          // cout << "fuck VEL" << endl;
-          // cout << vi(j) << endl;
-          cost += pow(vi(j) - max_vel_, 2) * ts_inv2; // multiply ts_inv3 to make vel and acc has similar magnitude
-
-          gradient(j, i + 0) += -2 * (vi(j) - max_vel_) / ts * ts_inv2;
-          gradient(j, i + 1) += 2 * (vi(j) - max_vel_) / ts * ts_inv2;
-        }
-        else if (vi(j) < -max_vel_)
-        {
-          cost += pow(vi(j) + max_vel_, 2) * ts_inv2;
-
-          gradient(j, i + 0) += -2 * (vi(j) + max_vel_) / ts * ts_inv2;
-          gradient(j, i + 1) += 2 * (vi(j) + max_vel_) / ts * ts_inv2;
-        }
-        else
-        {
-          /* code */
-        }
-      }
-    }
-
-    /* acceleration feasibility */
-    for (int i = 0; i < q.cols() - 2; i++)
-    {
-      Eigen::Vector3d ai = (q.col(i + 2) - 2 * q.col(i + 1) + q.col(i)) * ts_inv2;
-
-      //cout << "temp_a * ai=" ;
-      for (int j = 0; j < 3; j++)
-      {
-        if (ai(j) > max_acc_)
-        {
-          // cout << "fuck ACC" << endl;
-          // cout << ai(j) << endl;
-          cost += pow(ai(j) - max_acc_, 2);
-
-          gradient(j, i + 0) += 2 * (ai(j) - max_acc_) * ts_inv2;
-          gradient(j, i + 1) += -4 * (ai(j) - max_acc_) * ts_inv2;
-          gradient(j, i + 2) += 2 * (ai(j) - max_acc_) * ts_inv2;
-        }
-        else if (ai(j) < -max_acc_)
-        {
-          cost += pow(ai(j) + max_acc_, 2);
-
-          gradient(j, i + 0) += 2 * (ai(j) + max_acc_) * ts_inv2;
-          gradient(j, i + 1) += -4 * (ai(j) + max_acc_) * ts_inv2;
-          gradient(j, i + 2) += 2 * (ai(j) + max_acc_) * ts_inv2;
-        }
-        else
-        {
-          /* code */
-        }
-      }
-      //cout << endl;
-    }
-
-#endif
   }
 
   bool BsplineOptimizer::check_collision_and_rebound(void)

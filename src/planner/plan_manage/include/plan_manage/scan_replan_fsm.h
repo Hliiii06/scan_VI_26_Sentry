@@ -11,6 +11,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <scan_planner_msgs/msg/task_authorization.hpp>
+#include <scan_planner_msgs/msg/execution_status.hpp>
 #include <vector>
 #include <visualization_msgs/msg/marker.hpp>
 
@@ -120,6 +121,15 @@ namespace scan_planner
     // 因此增加显式信号；transient_local 保证后启动的执行端也能收到当前状态。
     rclcpp::Publisher<scan_planner_msgs::msg::TaskAuthorization>::SharedPtr task_active_pub_;
     bool task_active_{false};
+    using Status = scan_planner_msgs::msg::ExecutionStatus;
+    rclcpp::Subscription<Status>::SharedPtr status_sub_;
+    uint64_t reference_version_{0};
+    uint8_t execution_state_{Status::TRACKING};
+    double finish_dist_, finish_speed_, handoff_distance_, handoff_velocity_;
+    bool atGoal() const;
+    void retireTrajectory();
+    void finishGoal();
+    void statusCallback(Status::ConstSharedPtr msg);
     rclcpp::Publisher<scan_planner_msgs::msg::RecoveryStatus>::SharedPtr recovery_status_pub_;
     uint32_t task_counter_{0};   // 每接受一个新任务自增，用于让执行端区分新旧授权
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr planner_heartbeat_pub_;
@@ -129,7 +139,6 @@ namespace scan_planner
 
     /* helper functions */
     bool callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj); // front-end and back-end method
-    bool callEmergencyStop(Eigen::Vector3d stop_pos);                          // front-end and back-end method
     bool planFromCurrentTraj();
     void setStartStateFromOdomOrCurrentTraj();
 

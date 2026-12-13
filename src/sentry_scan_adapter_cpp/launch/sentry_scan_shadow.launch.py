@@ -129,6 +129,10 @@ def _setup(context):
     adapter_cloud = value("cloud_topic")
 
     common = {"use_sim_time": use_sim_time}
+    # Keep the planar speed envelope within both body-axis limits for all yaw angles.
+    planner = _namespace_params(planner_yaml, "scan_planner_node", {})
+    controller = _namespace_params(controllers_yaml, "closed_loop_controller", {})
+    speed = min(planner["manager.max_vel"], controller["max_vx"], controller["max_vy"])
     nodes = [
         LogInfo(msg="Super-LIO -> SCAN -> closed_loop_controller; cmd_vel output: "
                     + value("controller_cmdvel_topic")
@@ -166,6 +170,7 @@ def _setup(context):
                 _namespace_params(planner_yaml, "scan_planner_node", {
                     **common,
                     "fsm.navi_mode": navi_mode,
+                    "manager.max_vel": speed,
                     **tracking_overrides,
                     "grid_map.sensor_type": "lidar",
                     "grid_map.frame_id": planning_frame,
@@ -191,6 +196,10 @@ def _setup(context):
             namespace=NAMESPACE, output="screen",
             parameters=[_namespace_params(controllers_yaml, "closed_loop_controller", {
                 **common,
+                "max_speed": speed,
+                "max_acc": planner["manager.max_acc"],
+                "finish_dist": planner["fsm.finish_dist"],
+                "finish_speed": planner["fsm.finish_speed"],
                 "yaw_mode": "hold",
                 "spin_rate": 0.0,
                 # 直连实车：MCU 保留朝向所有权，不接管 yaw

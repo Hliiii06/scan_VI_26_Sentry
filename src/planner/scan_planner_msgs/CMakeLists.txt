@@ -10,6 +10,7 @@ find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Bspline.msg"
+  "msg/ExecutionStatus.msg"
   "msg/DataDisp.msg"
   "msg/TaskAuthorization.msg"
   "msg/ReferencePath.msg"

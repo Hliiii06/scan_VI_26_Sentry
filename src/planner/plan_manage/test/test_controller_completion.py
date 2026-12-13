@@ -12,7 +12,7 @@ from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile
-from scan_planner_msgs.msg import Bspline, TaskAuthorization
+from scan_planner_msgs.msg import Bspline, ExecutionStatus, TaskAuthorization
 
 
 def test_completed_trajectory_stays_stopped_until_new_trajectory(tmp_path):
@@ -22,7 +22,8 @@ def test_completed_trajectory_stays_stopped_until_new_trajectory(tmp_path):
     node = rclpy.create_node("driver", namespace=namespace, context=context)
     executor = SingleThreadedExecutor(context=context)
     executor.add_node(node)
-    commands = []
+    commands, statuses = [], []
+    node.create_subscription(ExecutionStatus, "planning/execution_status", statuses.append, 30)
     node.create_subscription(Twist, "cmd_vel", commands.append, 30)
     odom_pub = node.create_publisher(Odometry, "body_pose", 10)
     trajectory_pub = node.create_publisher(Bspline, "planning/bspline", 10)
@@ -68,9 +69,12 @@ def test_completed_trajectory_stays_stopped_until_new_trajectory(tmp_path):
         trajectory = Bspline()
         trajectory.order = 3
         trajectory.traj_id = task_id
+        trajectory.task_id = task_id
+        trajectory.final_segment = True
+        trajectory.target = Point(x=target)
         trajectory.start_time = node.get_clock().now().to_msg()
         trajectory.pos_pts = [Point(x=target) for _ in range(6)]
-        trajectory.knots = [0.1 * (i - 3) for i in range(10)]
+        trajectory.knots = [0.2 * (i - 3) for i in range(10)]
         trajectory_pub.publish(trajectory)
         return trajectory
 
@@ -87,13 +91,19 @@ def test_completed_trajectory_stays_stopped_until_new_trajectory(tmp_path):
         old_trajectory = send_trajectory(1.0, 1)
         wait(lambda: any(c.linear.x > 0.1 for c in commands))
 
-        # Time expiry alone must retain correction while the robot has not arrived.
-        spin(0.4)
+        # Expiration requests a new plan. It cannot complete a stationary robot.
+        spin(0.7)
         commands.clear()
         spin(0.1)
-        assert commands and all(c.linear.x > 0.1 for c in commands)
-
+        assert stopped()
+        assert statuses[-1].state == ExecutionStatus.EXPIRED
+        assert statuses[-1].goal_distance == 1.0
         position = 1.0
+        spin(0.05)
+        old_trajectory.traj_id += 1
+        old_trajectory.start_time = node.get_clock().now().to_msg()
+        trajectory_pub.publish(old_trajectory)
+        wait(lambda: statuses[-1].state == ExecutionStatus.REACHED)
         spin(0.15)
         commands.clear()
         spin(0.1)
@@ -126,19 +136,42 @@ def test_completed_trajectory_stays_stopped_until_new_trajectory(tmp_path):
         grant = TaskAuthorization(active=True, task_id=3)
         grant.header.stamp = node.get_clock().now().to_msg()
         authorization_pub.publish(grant)
-        old_trajectory.start_time = revoked.header.stamp
+        old_trajectory.start_time = node.get_clock().now().to_msg()
         trajectory_pub.publish(old_trajectory)
         spin(0.15)
         assert stopped(), "Pre-stop packet drove the robot before the new recovery spline arrived"
         send_trajectory(-1.0, 4)
         wait(lambda: any(c.linear.x < -0.1 for c in commands))
         # Fresh start time relative to completed trajectory, but older than the revocation.
+        old_trajectory.task_id = 4
+        old_trajectory.traj_id = 5
         old_trajectory.start_time = revoked.header.stamp
         trajectory_pub.publish(old_trajectory)
         spin(0.1)
         commands.clear()
         spin(0.1)
-        assert commands and all(c.linear.x < -0.1 for c in commands),             "A rejected pre-stop packet erased or replaced the recovery trajectory"
+        assert commands and all(c.linear.x < -0.1 for c in commands)
+        # A curve can overtake its grant on the other DDS topic.
+        old_trajectory.task_id = 5
+        old_trajectory.start_time = node.get_clock().now().to_msg()
+        trajectory_pub.publish(old_trajectory)
+        spin(0.05)
+        assert commands[-1].linear.x < 0.0
+        grant.task_id = 5
+        grant.header.stamp = node.get_clock().now().to_msg()
+        authorization_pub.publish(grant)
+        wait(lambda: commands[-1].linear.x > 0.05)
+        assert statuses[-1].task_id == 5
+        # A planner restart revokes the last active spline and starts a new ID sequence.
+        startup = TaskAuthorization(active=False, task_id=0)
+        startup.header.stamp = node.get_clock().now().to_msg()
+        authorization_pub.publish(startup)
+        spin(0.05)
+        assert commands[-1].linear.x == 0.0
+        authorization_pub.publish(grant)  # old epoch
+        send_trajectory(-1.0, 1)
+        wait(lambda: commands[-1].linear.x < -0.05)
+        assert statuses[-1].task_id == 1
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGINT)

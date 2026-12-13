@@ -56,7 +56,6 @@ scan_planner_node:
     manager.max_acc: 0.5
     manager.max_jerk: 4.0
     manager.control_points_distance: 0.2
-    manager.feasibility_tolerance: 0.5
     manager.planning_horizon: 3.5
 
     optimization.lambda_smooth: 1.0

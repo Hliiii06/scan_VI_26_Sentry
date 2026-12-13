@@ -151,9 +151,6 @@ namespace scan_planner
     pp_.max_vel_ = get_double("manager.max_vel", -1.0);
     pp_.max_acc_ = get_double("manager.max_acc", -1.0);
     pp_.max_jerk_ = get_double("manager.max_jerk", -1.0);
-    pp_.vel_tolerance_ = get_double("optimization.vel_tolerance", 1.0);
-    pp_.acc_tolerance_ = get_double("optimization.acc_tolerance", 1.0);
-    pp_.feasibility_tolerance_ = get_double("manager.feasibility_tolerance", 0.0);
     pp_.ctrl_pt_dist = get_double("manager.control_points_distance", -1.0);
     pp_.planning_horizon_ = get_double("manager.planning_horizon", 5.0);
     if (!node->has_parameter("manager.reference_path_tracking"))
@@ -161,9 +158,10 @@ namespace scan_planner
     reference_path_tracking_ = node->get_parameter("manager.reference_path_tracking").as_bool();
     if (!std::isfinite(pp_.max_vel_) || pp_.max_vel_ <= 0.0 ||
         !std::isfinite(pp_.max_acc_) || pp_.max_acc_ <= 0.0 ||
+        !std::isfinite(pp_.max_jerk_) || pp_.max_jerk_ <= 0.0 ||
         !std::isfinite(pp_.ctrl_pt_dist) || pp_.ctrl_pt_dist <= 1e-6 ||
         !std::isfinite(pp_.planning_horizon_) || pp_.planning_horizon_ <= 0.0)
-      throw std::invalid_argument("manager velocity, acceleration, control point distance and horizon must be finite and positive");
+      throw std::invalid_argument("manager velocity, acceleration, jerk, control point distance and horizon must be finite and positive");
     RCLCPP_INFO(node_->get_logger(),
                 "Mode3 reference_path_tracking=%s (read at startup); "
                 "manager horizon=%.2f m, max_vel=%.2f m/s, max_acc=%.2f m/s^2",
@@ -211,7 +209,7 @@ namespace scan_planner
       continuous_failures_count_++;
       return false;
     }
-    if ((start_pt - local_target_pt).norm() < 0.2)
+    if ((start_pt - local_target_pt).head<2>().norm() < 1e-6)
     {
       cout << "Close to goal" << endl;
       continuous_failures_count_++;
@@ -222,7 +220,7 @@ namespace scan_planner
     double t_init = 0.0, t_opt = 0.0, t_refine = 0.0;
 
     /*** STEP 1: INIT ***/
-    double ts = (start_pt - local_target_pt).norm() > 0.1 ? pp_.ctrl_pt_dist / pp_.max_vel_ * 1.2 : pp_.ctrl_pt_dist / pp_.max_vel_ * 5; // pp_.ctrl_pt_dist / pp_.max_vel_ is too tense, and will surely exceed the acc/vel limits
+    double ts = pp_.ctrl_pt_dist / pp_.max_vel_ * 1.2;
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
     // 是否开启全局贴合
     const bool use_reference = reference_path_tracking_ && local_reference_path_.size() >= 2;
@@ -434,6 +432,16 @@ namespace scan_planner
       continuous_failures_count_++;
       return false;
     }
+    // Cubic uniform endpoints are (P0 + 4 P1 + P2) / 6. Translate the fixed
+    // boundary triples before collision optimization. Least squares alone can
+    // move the start forward on each repeated reference update.
+    const int last = ctrl_pts.cols() - 1;
+    const Eigen::Vector2d start_shift = start_pt.head<2>() -
+        (ctrl_pts.col(0) + 4 * ctrl_pts.col(1) + ctrl_pts.col(2)).head<2>() / 6;
+    const Eigen::Vector2d end_shift = local_target_pt.head<2>() -
+        (ctrl_pts.col(last) + 4 * ctrl_pts.col(last-1) + ctrl_pts.col(last-2)).head<2>() / 6;
+    ctrl_pts.topLeftCorner(2, 3).colwise() += start_shift;
+    ctrl_pts.topRightCorner(2, 3).colwise() += end_shift;
     vector<vector<Eigen::Vector3d>> a_star_paths;
     a_star_paths = bspline_optimizer_rebound_->initControlPoints(ctrl_pts, true);
 
@@ -466,38 +474,23 @@ namespace scan_planner
     t_opt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     t_start = std::chrono::steady_clock::now();
 
-    /*** STEP 3: REFINE(RE-ALLOCATE TIME) IF NECESSARY ***/
-    UniformBspline pos = UniformBspline(ctrl_pts, 3, ts);
-    pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
-
-    double ratio;
-    bool flag_step_2_success = true;
-    if (!pos.checkFeasibility(ratio, false))
+    // Derivative control polygons bound the entire uniform cubic by convexity.
+    // Uniform retiming preserves the optimized geometry, including both endpoints.
+    double dt = ts;
+    for (int i = 0; i + 1 < ctrl_pts.cols(); ++i)
     {
-      RCLCPP_INFO(node_->get_logger(),
-                  "Need to reallocate time: ratio=%.3f, dt=%.3f, start_speed=%.3f, target_distance=%.3f",
-                  ratio, ts, start_vel.norm(), (local_target_pt - start_pt).norm());
-
-      Eigen::MatrixXd optimal_control_points;
-      flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, ratio, ts, optimal_control_points);
-      if (flag_step_2_success)
-      {
-        // 时间重分配也会改变控制点位置，必须再按地形修正一次。
-        if (!applyTerrainZToControlPoints(optimal_control_points, "refined"))
-        {
-          continuous_failures_count_++;
-          return false;
-        }
-        pos = UniformBspline(optimal_control_points, 3, ts);
-      }
+      const Eigen::Vector2d d1 = (ctrl_pts.col(i+1) - ctrl_pts.col(i)).head<2>();
+      dt = std::max(dt, d1.norm() / pp_.max_vel_);
+      if (i + 2 >= ctrl_pts.cols()) continue;
+      const Eigen::Vector2d d2 = (ctrl_pts.col(i+2) - ctrl_pts.col(i+1)).head<2>() - d1;
+      dt = std::max(dt, std::sqrt(d2.norm() / pp_.max_acc_));
+      if (i + 3 >= ctrl_pts.cols()) continue;
+      const Eigen::Vector2d d3 =
+          (ctrl_pts.col(i+3) - 2*ctrl_pts.col(i+2) + ctrl_pts.col(i+1)).head<2>() - d2;
+      dt = std::max(dt, std::cbrt(d3.norm() / pp_.max_jerk_));
     }
-
-    if (!flag_step_2_success || !checkDynamicFeasibility(pos))
-    {
-      printf("\033[34mThis refined trajectory is unsafe or dynamically infeasible. Skip publishing it.\n\033[0m");
-      continuous_failures_count_++;
-      return false;
-    }
+    if (!ctrl_pts.allFinite() || !std::isfinite(dt) || dt <= 0.0) return false;
+    UniformBspline pos(ctrl_pts, 3, dt);
 
     t_refine = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
@@ -675,27 +668,6 @@ namespace scan_planner
     return true;
   }
 
-  bool SCANPlannerManager::refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points)
-  {
-    double t_inc;
-
-    Eigen::MatrixXd ctrl_pts; // = traj.getControlPoint()
-
-    // std::cout << "ratio: " << ratio << std::endl;
-    reparamBspline(traj, start_end_derivative, ratio, ctrl_pts, ts, t_inc);
-
-    traj = UniformBspline(ctrl_pts, 3, ts);
-
-    double t_step = traj.getTimeSum() / (ctrl_pts.cols() - 3);
-    bspline_optimizer_rebound_->ref_pts_.clear();
-    for (double t = 0; t < traj.getTimeSum() + 1e-4; t += t_step)
-      bspline_optimizer_rebound_->ref_pts_.push_back(traj.evaluateDeBoorT(t));
-
-    bool success = bspline_optimizer_rebound_->BsplineOptimizeTrajRefine(ctrl_pts, ts, optimal_control_points);
-
-    return success;
-  }
-
   void SCANPlannerManager::updateTrajInfo(const UniformBspline &position_traj, const rclcpp::Time time_now)
   {
     local_data_.start_time_ = time_now;
@@ -705,61 +677,6 @@ namespace scan_planner
     local_data_.start_pos_ = local_data_.position_traj_.evaluateDeBoorT(0.0);
     local_data_.duration_ = local_data_.position_traj_.getTimeSum();
     local_data_.traj_id_ += 1;
-  }
-
-  bool SCANPlannerManager::checkDynamicFeasibility(UniformBspline position_traj)
-  {
-    UniformBspline vel_traj = position_traj.getDerivative();
-    UniformBspline acc_traj = vel_traj.getDerivative();
-    const double duration = position_traj.getTimeSum();
-    const double sample_dt = std::max(0.01, std::min(0.05, duration / 50.0));
-    const double vel_limit = pp_.max_vel_ + pp_.vel_tolerance_;
-    const double acc_limit = pp_.max_acc_ + pp_.acc_tolerance_;
-
-    for (double t = 0.0; t < duration + 1e-6; t += sample_dt)
-    {
-      const double tc = std::min(t, duration);
-      Eigen::Vector3d vel = vel_traj.evaluateDeBoorT(tc);
-      if (vel.norm() > vel_limit)
-      {
-        RCLCPP_WARN(node_->get_logger(),
-                    "Dynamic feasibility failed: velocity at t=%.3f is %.3f > %.3f",
-                    tc, vel.norm(), vel_limit);
-        return false;
-      }
-
-      Eigen::Vector3d acc = acc_traj.evaluateDeBoorT(tc);
-      if (acc.norm() > acc_limit)
-      {
-        RCLCPP_WARN(node_->get_logger(),
-                    "Dynamic feasibility failed: acceleration at t=%.3f is %.3f > %.3f",
-                    tc, acc.norm(), acc_limit);
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  void SCANPlannerManager::reparamBspline(UniformBspline &bspline, vector<Eigen::Vector3d> &start_end_derivative, double ratio,
-                                         Eigen::MatrixXd &ctrl_pts, double &dt, double &time_inc)
-  {
-    double time_origin = bspline.getTimeSum();
-    int seg_num = bspline.getControlPoint().cols() - 3;
-    // double length = bspline.getLength(0.1);
-    // int seg_num = ceil(length / pp_.ctrl_pt_dist);
-
-    bspline.lengthenTime(ratio);
-    double duration = bspline.getTimeSum();
-    dt = duration / double(seg_num);
-    time_inc = duration - time_origin;
-
-    vector<Eigen::Vector3d> point_set;
-    for (double time = 0.0; time <= duration + 1e-4; time += dt)
-    {
-      point_set.push_back(bspline.evaluateDeBoorT(time));
-    }
-    UniformBspline::parameterizeToBspline(dt, point_set, start_end_derivative, ctrl_pts);
   }
 
 } // namespace scan_planner

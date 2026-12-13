@@ -43,11 +43,14 @@ RM→SCAN 实车适配层、RViz 配置与启动入口。**不含**仿真包（G
 保留的是 SCAN 原生机制（不属于我们加的安全层）：任务授权 `planning/task_active`、
 输入健康 `health_ok` 与 `planning/reset`（输入失效时撤销任务），它们不影响正常开车。
 
-跟踪器在轨迹时间结束、且实际 XY 位置误差小于 `finish_dist`（默认 0.15 m）后，
-会清除已完成轨迹并持续输出零速度。此后遥控移开车辆不会重新追踪旧终点；
-已完成轨迹的重复消息也会被拒绝，只有起始时间更新的新轨迹才能再次执行。
-仅轨迹时间结束而实际尚未到点时，仍保留位置纠偏。FSM 的 `WAIT_TARGET`
-表示规划状态；到点完成条件由跟踪器实际位置检查。
+**rebuild 第一阶段** 新增 [实车验收清单](REBUILD_STAGE1.md)。
+内部 `Bspline` 增加授权编号、参考版本和段终点信息，规划器与跟踪器须一起编译、部署和重启。
+对接全局规划器的 `ReferencePath`、`RecoveryStatus` 及 2 Hz 更新方式保持不变。
+
+控制器通过 `planning/execution_status` 反馈执行状态。最终段实际 XY 误差小于
+0.15 m 且实测平移速度小于 0.1 m/s 时报告到达，FSM 复核实测状态并撤权。
+局部段到期仍未到达时，控制器停止执行过期轨迹，FSM 从里程计重新规划。
+Mode 2 只按实测位置推进中间航点。Mode 3 全局端仍负责判断任务完成和停止发布路线。
 
 ---
 
@@ -56,7 +59,7 @@ RM→SCAN 实车适配层、RViz 配置与启动入口。**不含**仿真包（G
 ```
 src/planner/                    ← SCAN-Planner 核心（上游 SCAN-Planner-Ros2 的实现副本）
 ├── scan_planner_msgs/          自定义消息
-│   └── msg/{Bspline,DataDisp,TaskAuthorization}.msg
+│   └── msg/{Bspline,DataDisp,TaskAuthorization,ExecutionStatus,ReferencePath,RecoveryStatus}.msg
 │        Bspline：跟踪器接收的轨迹；DataDisp：可视化数据；TaskAuthorization：任务授权(task_id)
 ├── plan_env/                   栅格地图与射线
 │   ├── src/grid_map.cpp        占据栅格：点云融合、无效云拒绝、严格传感器配对、
@@ -155,7 +158,7 @@ nav_msgs/Path path
 
 | 输入 | `type` / `recovery_id` | 行为 |
 |---|---|---|
-| 普通 2 Hz 更新 | NORMAL / 0 | 正常执行中立即更新参考，局部规划沿用旧轨迹当前期望状态衔接 |
+| 普通 2 Hz 更新 | NORMAL / 0 | 更新参考并重规划，跟踪偏差超限时从实际位置和速度起步 |
 | 恢复候选 | RECOVERY / 本次失败编号 | 仅锁存停车期间、编号匹配时接受；规划验证成功后才恢复授权 |
 | 锁存期间的 NORMAL、旧编号或重复 RECOVERY | — | 不解除锁存，不发布运动轨迹 |
 
@@ -241,7 +244,7 @@ false 同时关闭参考段初始化与新增贴合代价，恢复原来的局�
 可用 `ros2 param get /sentry_scan/scan_planner_node manager.reference_path_tracking` 检查参数，
 并以本次启动日志为准：当前开关在启动时缓存，不支持运行中通过 `ros2 param set` 切换。
 `optimization.lambda_reference_path` 是独立的贴合权重，越大越倾向于
-贴合参考，0 仅关闭该代价（仍沿参考初始化）。它不同于细化阶段的 `lambda_fitness`。
+贴合参考，0 仅关闭该代价（仍沿参考初始化）。时间分配统一拉伸节点间隔，不再使用旧的二次拟合代价 `lambda_fitness`。
 这些参数在启动时读取，修改后需重启节点；贴合是软约束，不保证逐个精确经过航点。
 
 局部初始化在旧轨迹过期时回退到多项式，拒绝非有限或退化采样，并限制采样尝试次数及

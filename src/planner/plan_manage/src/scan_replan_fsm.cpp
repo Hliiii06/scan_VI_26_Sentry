@@ -40,6 +40,13 @@ namespace scan_planner
     waypoint_reached_distance_ = load_parameter<double>(node_, "fsm.waypoint_reached_distance", 0.5);
     if (!std::isfinite(waypoint_reached_distance_) || waypoint_reached_distance_ <= 0.0)
       throw std::runtime_error("fsm.waypoint_reached_distance must be finite and positive");
+    finish_dist_ = load_parameter<double>(node_, "fsm.finish_dist", 0.15);
+    finish_speed_ = load_parameter<double>(node_, "fsm.finish_speed", 0.1);
+    handoff_distance_ = load_parameter<double>(node_, "fsm.handoff_distance", 0.15);
+    handoff_velocity_ = load_parameter<double>(node_, "fsm.handoff_velocity", 0.25);
+    for (const double limit : {finish_dist_, finish_speed_, handoff_distance_, handoff_velocity_})
+      if (!std::isfinite(limit) || limit <= 0.0)
+        throw std::runtime_error("Arrival and handoff limits must be finite and positive");
     replan_thresh_ = load_parameter<double>(node_, "fsm.thresh_replan", -1.0);
     no_replan_thresh_ = load_parameter<double>(node_, "fsm.thresh_no_replan", -1.0);
     planning_horizon_ = load_parameter<double>(node_, "fsm.planning_horizon", -1.0);
@@ -113,6 +120,9 @@ namespace scan_planner
     task_active_pub_ = node_->create_publisher<scan_planner_msgs::msg::TaskAuthorization>(
         "planning/task_active", rclcpp::QoS(1).reliable().transient_local());
     publishTaskActive(false);
+    status_sub_ = node_->create_subscription<Status>(
+        "planning/execution_status", 5,
+        std::bind(&SCANReplanFSM::statusCallback, this, std::placeholders::_1));
     recovery_status_pub_ = node_->create_publisher<scan_planner_msgs::msg::RecoveryStatus>(
         "task/recovery_status", rclcpp::QoS(1).reliable().transient_local());
 
@@ -159,7 +169,6 @@ namespace scan_planner
 
     if (planNextWaypoint())
     {
-      publishTaskActive(true);
       changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
     }
     else
@@ -197,7 +206,13 @@ namespace scan_planner
     if (!use_message_height && p.z < -0.1)
       return;
 
-    cout << "Triggered!" << endl;
+    if (reset_requested_) return;
+    // A manual goal replaces the previous task even when its local plan fails.
+    retireTrajectory();
+    have_target_ = false;
+    need_hover_stop_ = false;
+    replan_fail_count_ = 0;
+    changeFSMExecState(WAIT_TARGET, "MANUAL_REPLACE");
     trigger_ = true;
     init_pt_ = odom_pos_;
 
@@ -212,6 +227,13 @@ namespace scan_planner
                   "(replacing rviz_goal_height %.3f)",
                   end_pt_(0), end_pt_(1), goal_z - body_height_, goal_z, rviz_goal_height_);
       end_pt_(2) = goal_z;
+    }
+    if (atGoal() || (end_pt_ - odom_pos_).head<2>().norm() < 1e-6)
+    {
+      visualization_->displayGoalPoint(end_pt_, Eigen::Vector4d(0, 0.5, 0.5, 1), 0.3, 0);
+      if (atGoal()) finishGoal();
+      else trigger_ = false;  // Already at the requested XY while moving. Keep the stop.
+      return;
     }
     success = planner_manager_->planGlobalTraj(odom_pos_, odom_vel_, Eigen::Vector3d::Zero(), end_pt_, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
 
@@ -235,13 +257,8 @@ namespace scan_planner
       end_vel_.setZero();
       have_target_ = true;
       have_new_target_ = true;
-      publishTaskActive(true);
-
-      /*** FSM ***/
-      if (exec_state_ == WAIT_TARGET)
-        changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
-      else if (exec_state_ == EXEC_TRAJ)
-        changeFSMExecState(REPLAN_TRAJ, "TRIG");
+      ++reference_version_;
+      changeFSMExecState(GEN_NEW_TRAJ, "TRIG");
 
       // visualization_->displayGoalPoint(end_pt_, Eigen::Vector4d(1, 0, 0, 1), 0.3, 0);
       visualization_->displayGlobalPathList(gloabl_traj, 0.1, 0);
@@ -313,6 +330,7 @@ namespace scan_planner
       return false;
     }
 
+    ++reference_version_;
     end_pt_ = active_waypoints_[current_wp_];
     setStartStateFromOdomOrCurrentTraj();
 
@@ -402,7 +420,7 @@ namespace scan_planner
   void SCANReplanFSM::pathCallback(const scan_planner_msgs::msg::ReferencePath::ConstSharedPtr &msg)
   {
     using Reference = scan_planner_msgs::msg::ReferencePath;
-    if (!msg || (msg->type != Reference::NORMAL && msg->type != Reference::RECOVERY) ||
+    if (reset_requested_ || !msg || (msg->type != Reference::NORMAL && msg->type != Reference::RECOVERY) ||
         (msg->type == Reference::NORMAL && msg->recovery_id != 0) ||
         (msg->type == Reference::RECOVERY && !recovery_gate_.matches(msg->recovery_id)))
     {
@@ -460,6 +478,14 @@ namespace scan_planner
       RCLCPP_ERROR(node_->get_logger(), "Unable to build NORMAL reference; retaining existing task");
       return;
     }
+    // NORMAL refreshes with the same endpoint stay in one task. A materially
+    // changed destination must not inherit the previous execution grant.
+    if (task_active_ && (waypoints.back() - mission_goal_ground_).head<2>().norm() > finish_dist_)
+    {
+      retireTrajectory();
+      changeFSMExecState(GEN_NEW_TRAJ, "REFERENCE_REPLACE");
+    }
+    ++reference_version_;
     mission_goal_ground_ = waypoints.back();
     mission_goal_ground_.z() -= body_height_;
     trigger_ = true;
@@ -540,7 +566,7 @@ namespace scan_planner
     have_target_ = true;
     trigger_ = true;
     replan_fail_count_ = 0;
-    publishTaskActive(true);
+    ++reference_version_;
     publishLocalTrajectory();
     changeFSMExecState(EXEC_TRAJ, "RECOVERY_VALIDATED");
     flag_escape_emergency_ = true;
@@ -591,6 +617,46 @@ namespace scan_planner
     go2_execution_frozen_ = msg->data;
   }
 
+  void SCANReplanFSM::statusCallback(Status::ConstSharedPtr msg)
+  {
+    if (!task_active_ || msg->task_id != task_counter_ ||
+        msg->traj_id != planner_manager_->local_data_.traj_id_) return;
+    if (msg->state == Status::INTERRUPTED)
+    {
+      // A stale odometry stream or planner heartbeat must not restart the old task.
+      reset_requested_ = true;
+      return;
+    }
+    if (msg->reference_version == reference_version_) execution_state_ = msg->state;
+  }
+
+  bool SCANReplanFSM::atGoal() const
+  {
+    const double age = (node_->now() - last_odom_receive_time_).seconds();
+    return have_odom_ && age >= 0.0 && age <= recovery_odom_timeout_ &&
+           (end_pt_ - odom_pos_).head<2>().norm() < finish_dist_ &&
+           odom_vel_.head<2>().norm() < finish_speed_;
+  }
+
+  void SCANReplanFSM::retireTrajectory()
+  {
+    if (task_active_) publishTaskActive(false);
+    auto &info = planner_manager_->local_data_;
+    info.start_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    info.duration_ = 0.0;
+    execution_state_ = Status::TRACKING;
+  }
+
+  void SCANReplanFSM::finishGoal()
+  {
+    retireTrajectory();
+    have_target_ = have_new_target_ = trigger_ = false;
+    replan_fail_count_ = 0;
+    active_waypoints_.clear();
+    current_wp_ = 0;
+    changeFSMExecState(WAIT_TARGET, "GOAL_REACHED");
+  }
+
   void SCANReplanFSM::publishTaskActive(bool active)
   {
     // Revocation also advances the cutoff when an already-stopped task becomes latched.
@@ -599,7 +665,7 @@ namespace scan_planner
     task_active_ = active;
     scan_planner_msgs::msg::TaskAuthorization msg;
     msg.header.stamp = node_->now();
-    msg.header.frame_id = "world";
+    msg.header.frame_id = self_inflation_frame_id_;
     msg.active = active;
     msg.task_id = task_counter_;
     task_active_pub_->publish(msg);
@@ -755,7 +821,7 @@ namespace scan_planner
 
   void SCANReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call)
   {
-    if (new_state == EMERGENCY_STOP && navi_mode_ == NAVI_MODE::REFERENCE_PATH)
+    if (new_state == EMERGENCY_STOP)
     {
       if (exec_state_ != EMERGENCY_STOP) flag_escape_emergency_ = true;
       publishTaskActive(false);
@@ -812,6 +878,34 @@ namespace scan_planner
       fsm_num = 0;
     }
 
+    if (have_target_ && (exec_state_ == GEN_NEW_TRAJ || exec_state_ == REPLAN_TRAJ ||
+                         exec_state_ == EXEC_TRAJ))
+    {
+      const bool intermediate = isWaypointSequenceMode() &&
+          current_wp_ + 1 < static_cast<int>(active_waypoints_.size());
+      if (intermediate && (node_->now() - last_odom_receive_time_).seconds() <= recovery_odom_timeout_ &&
+          (end_pt_ - odom_pos_).head<2>().norm() < waypoint_reached_distance_)
+      {
+        ++current_wp_;
+        if (!planNextWaypoint())
+        {
+          need_hover_stop_ = true;
+          changeFSMExecState(EMERGENCY_STOP, "WAYPOINT_FAILED");
+          return;
+        }
+        changeFSMExecState(GEN_NEW_TRAJ, "WAYPOINT_REACHED");
+        return;
+      }
+      // A newly accepted goal may already be inside tolerance, with no
+      // executable segment. During tracking require matching controller feedback.
+      if (!intermediate && atGoal() &&
+          (exec_state_ != EXEC_TRAJ || execution_state_ == Status::REACHED))
+      {
+        finishGoal();
+        return;
+      }
+    }
+
     switch (exec_state_)
     {
     case INIT:
@@ -842,7 +936,7 @@ namespace scan_planner
     case GEN_NEW_TRAJ:
     {
       // 先尝试能否衔接上之前轨迹的速度以及加速度，以让运动平滑
-      if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !task_active_)
+      if (!task_active_)
       {
         start_pt_ = odom_pos_;
         start_vel_ = odom_vel_;
@@ -866,7 +960,6 @@ namespace scan_planner
       {
 
         replan_fail_count_ = 0;
-        if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !task_active_) publishTaskActive(true);
         changeFSMExecState(EXEC_TRAJ, "FSM");
         flag_escape_emergency_ = true;
       }
@@ -884,7 +977,6 @@ namespace scan_planner
       if (planFromCurrentTraj())
       {
         replan_fail_count_ = 0;
-        if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && !task_active_) publishTaskActive(true);
         changeFSMExecState(EXEC_TRAJ, "FSM");
       }
       else
@@ -906,46 +998,11 @@ namespace scan_planner
 
       Eigen::Vector3d pos = info->position_traj_.evaluateDeBoorT(t_cur);
 
-      if (isWaypointSequenceMode() &&
-          current_wp_ + 1 < (int)active_waypoints_.size() &&
-          (end_pt_ - odom_pos_).norm() < waypoint_reached_distance_)
+      if (execution_state_ != Status::TRACKING || t_cur >= info->duration_)
       {
-        current_wp_++;
-        if (planNextWaypoint())
-        {
-          changeFSMExecState(GEN_NEW_TRAJ, "FSM");
-          return;
-        }
-        replan_fail_count_++;
-        changeFSMExecState(GEN_NEW_TRAJ, "FSM");
-        return;
-      }
-
-      /* && (end_pt_ - pos).norm() < 0.5 */
-      if (t_cur > info->duration_ - 1e-2)
-      {
-        if (isWaypointSequenceMode() && current_wp_ + 1 < (int)active_waypoints_.size())
-        {
-          current_wp_++;
-          if (planNextWaypoint())
-          {
-            changeFSMExecState(GEN_NEW_TRAJ, "FSM");
-            return;
-          }
-          replan_fail_count_++;
-          changeFSMExecState(GEN_NEW_TRAJ, "FSM");
-          return;
-        }
-
-        if (isWaypointSequenceMode())
-        {
-          active_waypoints_.clear();
-          current_wp_ = 0;
-        }
-
-        have_target_ = false;
-
-        changeFSMExecState(WAIT_TARGET, "FSM");
+        // Never promote a waypoint or finish a task based on elapsed time.
+        retireTrajectory();
+        changeFSMExecState(GEN_NEW_TRAJ, "FRESH_START");
         return;
       }
       else if ((end_pt_ - pos).norm() < no_replan_thresh_)
@@ -982,11 +1039,7 @@ namespace scan_planner
         break;
       }
 
-      if (flag_escape_emergency_) // Avoiding repeated calls
-      {
-        callEmergencyStop(odom_pos_);
-      }
-      else
+      if (!flag_escape_emergency_)
       {
         if (enable_fail_safe_ && !need_hover_stop_ && odom_vel_.norm() < 0.1)
           changeFSMExecState(GEN_NEW_TRAJ, "FSM");
@@ -1050,35 +1103,22 @@ namespace scan_planner
 
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
     {
-      start_pt_ = info->position_traj_.evaluateDeBoorT(t_cur);
-      start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
-      start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
-
-      bool success = callReboundReplan(false, false);
-      if (!success)
-      {
-        success = callReboundReplan(true, false);
-        if (!success)
-        {
-          success = callReboundReplan(true, true);
-          if (!success)
-            return false;
-        }
-      }
-
-      return true;
-    }
-
-    start_pt_ = odom_pos_;
-    start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
-    start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
-
-    const Eigen::Vector2d to_goal = end_pt_.head<2>() - odom_pos_.head<2>();
-    if (to_goal.norm() > 1e-3 && start_vel_.head<2>().dot(to_goal) < 0.0)
-    {
-      start_vel_.setZero();
+      const Eigen::Vector3d ref_pos = info->position_traj_.evaluateDeBoorT(t_cur);
+      const Eigen::Vector3d ref_vel = info->velocity_traj_.evaluateDeBoorT(t_cur);
+      const bool continuous = task_active_ && t_cur < info->duration_ &&
+          (ref_pos - odom_pos_).head<2>().norm() <= handoff_distance_ &&
+          (ref_vel - odom_vel_).head<2>().norm() <= handoff_velocity_;
+      start_pt_ = continuous ? ref_pos : odom_pos_;
+      start_vel_ = continuous ? ref_vel : odom_vel_;
       start_acc_.setZero();
+      if (continuous) start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
+
+      // Fresh initialization must also bypass reuse of the old spline tail.
+      if (continuous && !have_new_target_ && callReboundReplan(false, false)) return true;
+      return callReboundReplan(true, false) || callReboundReplan(true, true);
     }
+
+    setStartStateFromOdomOrCurrentTraj();
 
     if (!planner_manager_->planGlobalTraj(
             start_pt_,
@@ -1119,9 +1159,9 @@ namespace scan_planner
     if (info->start_time_.seconds() < 1e-5 || info->duration_ <= 1e-5)
       return;
 
-    // 这里是检查轨迹是否是未开始或者已经超时大于2秒钟了
+    // 旧轨迹已经到期时从实测状态开始。
     const double raw_t_cur = (node_->now() - info->start_time_).seconds();
-    if (raw_t_cur < -1e-3 || raw_t_cur > info->duration_ + 0.2)
+    if (raw_t_cur < -1e-3 || raw_t_cur >= info->duration_)
       return;
 
     const double t_cur = std::min(std::max(raw_t_cur, 0.0), info->duration_);
@@ -1144,7 +1184,8 @@ namespace scan_planner
     LocalTrajData *info = &planner_manager_->local_data_;
     auto map = planner_manager_->grid_map_;
 
-    if (exec_state_ == WAIT_TARGET ||
+    if (!task_active_ || reset_requested_ || execution_state_ != Status::TRACKING ||
+        exec_state_ == WAIT_TARGET ||
         (navi_mode_ == NAVI_MODE::REFERENCE_PATH &&
          (recovery_gate_.waiting() || exec_state_ == EMERGENCY_STOP)) || info->start_time_.seconds() < 1e-5)
       return;
@@ -1207,8 +1248,18 @@ namespace scan_planner
   {
       auto info = &planner_manager_->local_data_;
 
-      /* publish traj */
+      // Only a validated local plan can create a new execution grant.
+      if (!task_active_) publishTaskActive(true);
+      execution_state_ = Status::TRACKING;
       scan_planner_msgs::msg::Bspline bspline;
+      bspline.task_id = task_counter_;
+      bspline.reference_version = reference_version_;
+      const bool intermediate = isWaypointSequenceMode() &&
+          current_wp_ + 1 < static_cast<int>(active_waypoints_.size());
+      bspline.final_segment = !intermediate && (local_target_pt_ - end_pt_).head<2>().norm() < 1e-6;
+      bspline.target.x = end_pt_.x();
+      bspline.target.y = end_pt_.y();
+      bspline.target.z = end_pt_.z();
       bspline.order = 3;
       bspline.start_time = info->start_time_;
       bspline.traj_id = info->traj_id_;
@@ -1234,42 +1285,6 @@ namespace scan_planner
       bspline_pub_->publish(bspline);
 
       visualization_->displayOptimalTraj(info->position_traj_, 0);
-  }
-
-  bool SCANReplanFSM::callEmergencyStop(Eigen::Vector3d stop_pos)
-  {
-
-    planner_manager_->EmergencyStop(stop_pos);
-
-    auto info = &planner_manager_->local_data_;
-
-    /* publish traj */
-    scan_planner_msgs::msg::Bspline bspline;
-    bspline.order = 3;
-    bspline.start_time = info->start_time_;
-    bspline.traj_id = info->traj_id_;
-
-    Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
-    bspline.pos_pts.reserve(pos_pts.cols());
-    for (int i = 0; i < pos_pts.cols(); ++i)
-    {
-      geometry_msgs::msg::Point pt;
-      pt.x = pos_pts(0, i);
-      pt.y = pos_pts(1, i);
-      pt.z = pos_pts(2, i);
-      bspline.pos_pts.push_back(pt);
-    }
-
-    Eigen::VectorXd knots = info->position_traj_.getKnot();
-    bspline.knots.reserve(knots.rows());
-    for (int i = 0; i < knots.rows(); ++i)
-    {
-      bspline.knots.push_back(knots(i));
-    }
-
-    bspline_pub_->publish(bspline);
-
-    return true;
   }
 
   void SCANReplanFSM::getLocalTarget()

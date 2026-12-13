@@ -12,7 +12,7 @@
 //   3. 收到新轨迹时用消息自带的 start_time 对齐执行时间，而不是无条件把
 //      exec_time 清零，使其与 FSM 的 local_data_.start_time_ 时序一致。
 //   4. 增加 odom 有效性/新鲜度检查、显式 reset（取消）输入与轨迹合法性校验。
-//   5. 轨迹结束且实际到点后清除轨迹，拒绝已完成轨迹的重复消息。
+//   5. 实际到点或轨迹到期后清除轨迹，分别反馈到达和需要重新规划。
 
 #include <algorithm>
 #include <cmath>
@@ -27,6 +27,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <scan_planner_msgs/msg/bspline.hpp>
+#include <scan_planner_msgs/msg/execution_status.hpp>
 #include <scan_planner_msgs/msg/task_authorization.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -39,6 +40,7 @@ namespace scan_planner
 class ClosedLoopController : public rclcpp::Node
 {
 public:
+  using Status = scan_planner_msgs::msg::ExecutionStatus;
   ClosedLoopController() : Node("closed_loop_controller")
   {
     time_forward_ = declare_parameter<double>("time_forward", 0.8);
@@ -48,6 +50,12 @@ public:
     max_vy_ = declare_parameter<double>("max_vy", 1.0);
     max_vyaw_ = declare_parameter<double>("max_vyaw", 1.5);
     finish_dist_ = declare_parameter<double>("finish_dist", 0.15);
+    finish_speed_ = declare_parameter<double>("finish_speed", 0.1);
+    max_speed_ = declare_parameter<double>("max_speed", std::max(max_vx_, max_vy_));
+    max_acc_ = declare_parameter<double>("max_acc", 1.0);
+    for (const double limit : {max_acc_, max_speed_, max_vx_, max_vy_, finish_dist_, finish_speed_})
+      if (!std::isfinite(limit) || limit <= 0.0)
+        throw std::runtime_error("Planar speed and arrival limits must be finite and positive");
     yaw_mode_ = declare_parameter<std::string>("yaw_mode", "hold");
     spin_rate_ = declare_parameter<double>("spin_rate", 0.0);
     odom_timeout_ = declare_parameter<double>("odom_timeout", 0.5);
@@ -85,6 +93,7 @@ public:
     task_active_sub_ = create_subscription<scan_planner_msgs::msg::TaskAuthorization>(
         "planning/task_active", rclcpp::QoS(1).reliable().transient_local(),
         std::bind(&ClosedLoopController::taskActiveCallback, this, std::placeholders::_1));
+    status_pub_ = create_publisher<Status>("planning/execution_status", 5);
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
     planner_heartbeat_sub_ = create_subscription<std_msgs::msg::Bool>(
         "planning/heartbeat", 10, [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
@@ -95,9 +104,9 @@ public:
           }
         });
     execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
+    last_command_time_ = now();
     cmd_timer_ = create_wall_timer(std::chrono::milliseconds(10),
                                    std::bind(&ClosedLoopController::cmdCallback, this));
-    last_update_time_ = now();
 
     // 配置信息输出
     RCLCPP_INFO(get_logger(),
@@ -125,7 +134,7 @@ private:
   static Eigen::Vector2d clampNorm(const Eigen::Vector2d &value, double max_norm)
   {
     const double norm = value.norm();
-    return (norm <= max_norm || norm < 1e-6) ? value : value / norm * max_norm;
+    return norm <= max_norm ? value : value / norm * max_norm;
   }
 
   // 功能函数
@@ -142,6 +151,8 @@ private:
   // 功能函数
   void publishStop(double yaw_rate = 0.0)
   {
+    last_command_.setZero();
+    last_command_time_ = now();
     geometry_msgs::msg::Twist cmd;
     cmd.angular.z = yaw_candidate_enabled_ ? std::clamp(yaw_rate, -max_vyaw_, max_vyaw_) : 0.0;
     cmd_vel_pub_->publish(cmd);
@@ -159,7 +170,7 @@ private:
   void clearTrajectory(const std::string &reason)
   {
     if (receive_traj_)
-      RCLCPP_WARN(get_logger(), "Trajectory cleared: %s", reason.c_str());
+      RCLCPP_INFO(get_logger(), "Trajectory cleared: %s", reason.c_str());
     receive_traj_ = false;
     traj_.clear();
     traj_duration_ = 0.0;
@@ -169,42 +180,42 @@ private:
   // 
   void taskActiveCallback(const scan_planner_msgs::msg::TaskAuthorization::ConstSharedPtr msg)
   {
-    if (msg->task_id > last_task_id_)
-      last_task_id_ = msg->task_id;
-
+    const rclcpp::Time stamp(msg->header.stamp);
+    if (stamp < planner_epoch_) return;
+    // The planner publishes a stamped task-0 revocation on startup. A restarted
+    // planner can reuse numeric IDs, but never inherit the previous spline.
+    if (!msg->active && msg->task_id == 0 && stamp > planner_epoch_)
+    {
+      planner_epoch_ = stamp;
+      last_task_id_ = revoked_up_to_ = trajectory_task_id_ = 0;
+      if (pending_ && rclcpp::Time(pending_->start_time) <= stamp) pending_.reset();
+    }
+    if (msg->task_id < last_task_id_) return;
     if (!msg->active)
     {
-      const rclcpp::Time revoked_at(msg->header.stamp);
-      if (revoked_at > cancel_time_) cancel_time_ = revoked_at;
-      // 规划端撤权：本地锁止到该编号，之后编号不大于它的授权一律不放行。
-      if (msg->task_id > revoked_up_to_)
-        revoked_up_to_ = msg->task_id;
-      if (task_active_ || receive_traj_)
-      {
-        task_active_ = false;
-        clearTrajectory("task authorization revoked by planner");
-        publishExecutionFrozen(false);
-        publishStop();
-      }
-      RCLCPP_WARN(get_logger(), "Task authorization REVOKED by planner (task_id=%u)",
-                  msg->task_id);
+      if (stamp > cancel_time_) cancel_time_ = stamp;
+      last_task_id_ = msg->task_id;
+      revoked_up_to_ = std::max(revoked_up_to_, msg->task_id);
+      if (pending_ && pending_->task_id <= revoked_up_to_) pending_.reset();
+      task_active_ = false;
+      clearTrajectory("task revoked");
+      publishExecutionFrozen(false);
+      publishStop();
       return;
     }
-
-    // 只接受**编号大于已撤销编号**的授权。取消之前发布、延迟到达的旧授权
-    // 编号不会更大，因此不会把已锁止的执行端重新放行。
-    if (msg->task_id <= revoked_up_to_)
-    {
-      RCLCPP_WARN(get_logger(),
-                  "Ignoring stale task authorization task_id=%u (revoked up to %u)",
-                  msg->task_id, revoked_up_to_);
+    if (msg->task_id <= revoked_up_to_ || (task_active_ && msg->task_id == last_task_id_))
       return;
-    }
 
-    if (task_active_)
-      return;
+    // A grant never transfers the previous trajectory to the new task.
+    clearTrajectory("new task");
+    publishStop();
+    last_task_id_ = msg->task_id;
     task_active_ = true;
-    RCLCPP_WARN(get_logger(), "Task authorization GRANTED (task_id=%u)", msg->task_id);
+    if (pending_ && pending_->task_id <= last_task_id_)
+    {
+      auto candidate = std::move(pending_);
+      if (candidate->task_id == last_task_id_) bsplineCallback(candidate);
+    }
   }
 
   /// 收到取消时**立即在本地锁止**，不等规划端发布撤权。
@@ -228,6 +239,7 @@ private:
     cancel_time_ = now();
     // 先本地锁止执行授权，再清轨迹：规划端若仍在计算旧任务，其随后发布的
     // 轨迹与授权都不能再让本端动起来（Codex 第二轮指出的竞态窗口）。
+    pending_.reset();
     lockOutLocally("cancel received");
     clearTrajectory("reset requested; stopping and forgetting the active trajectory");
     publishExecutionFrozen(false);
@@ -239,7 +251,22 @@ private:
 
   void bsplineCallback(const scan_planner_msgs::msg::Bspline::ConstSharedPtr msg)
   {
-    if (msg->pos_pts.empty() || msg->knots.empty() || msg->order <= 0)
+    if (require_task_authorization_)
+    {
+      if (msg->task_id <= revoked_up_to_ || msg->task_id < last_task_id_) return;
+      if (!task_active_ || msg->task_id != last_task_id_)
+      {
+        // DDS ordering is per topic. A future curve must not overwrite a live one.
+        if (!pending_ || msg->task_id > pending_->task_id ||
+            (msg->task_id == pending_->task_id && msg->traj_id > pending_->traj_id))
+          pending_ = msg;
+        return;
+      }
+      if (msg->task_id == trajectory_task_id_ &&
+          (msg->traj_id <= traj_id_ || msg->reference_version < reference_version_)) return;
+    }
+    if (msg->pos_pts.empty() || msg->knots.empty() || msg->order != 3 ||
+        !std::isfinite(msg->target.x) || !std::isfinite(msg->target.y))
     {
       RCLCPP_WARN(get_logger(), "Ignoring invalid B-spline (order/pts/knots)");
       return;
@@ -281,9 +308,9 @@ private:
     Eigen::VectorXd knots(msg->knots.size());
     for (size_t i = 0; i < msg->knots.size(); ++i)
     {
-      if (!std::isfinite(msg->knots[i]))
+      if (!std::isfinite(msg->knots[i]) || (i && msg->knots[i] <= msg->knots[i-1]))
       {
-        RCLCPP_WARN(get_logger(), "Ignoring B-spline with non-finite knot");
+        RCLCPP_WARN(get_logger(), "Ignoring invalid or non-increasing B-spline knot");
         return;
       }
       knots(i) = msg->knots[i];
@@ -362,13 +389,16 @@ private:
     traj_.push_back(traj_[1].getDerivative());
     traj_duration_ = duration;
     traj_id_ = msg->traj_id;
-    last_update_time_ = now();
+    trajectory_task_id_ = msg->task_id;
+    reference_version_ = msg->reference_version;
+    final_segment_ = msg->final_segment;
+    target_ << msg->target.x, msg->target.y;
     exec_time_ = candidate_exec_time;
 
     // hold 模式锁定接收轨迹瞬间的机身朝向。
     hold_yaw_ = odom_yaw_;
     have_hold_yaw_ = true;
-    accepted_traj_start_time_ = start_time;
+    accepted_traj_start_time_ = start_time.seconds() > 1e-5 ? start_time : now();
     receive_traj_ = true;
     RCLCPP_INFO(get_logger(), "Received trajectory %lld, duration %.3fs, start at t=%.3fs",
                 static_cast<long long>(msg->traj_id), traj_duration_, exec_time_);
@@ -392,11 +422,33 @@ private:
                            "Rejecting odometry with invalid orientation quaternion");
       return;
     }
+    const Eigen::Vector2d velocity(msg->twist.twist.linear.x, msg->twist.twist.linear.y);
+    if (!velocity.allFinite()) return;
     tf2::Quaternion quaternion(q.x / norm, q.y / norm, q.z / norm, q.w / norm);
     odom_pos_ << pose.position.x, pose.position.y, pose.position.z;
     odom_yaw_ = tf2::getYaw(quaternion);
+    odom_velocity_ = velocity;
+    odom_frame_ = msg->header.frame_id;
     last_odom_time_ = now();
     have_odom_ = true;
+  }
+
+  void report(uint8_t state)
+  {
+    if (!receive_traj_) return;
+    Status status;
+    status.header.stamp = now();
+    status.header.frame_id = odom_frame_;
+    status.task_id = trajectory_task_id_;
+    status.traj_id = traj_id_;
+    status.reference_version = reference_version_;
+    status.state = state;
+    status.tracking_error = (traj_[0].evaluateDeBoorT(exec_time_) - odom_pos_).head<2>().norm();
+    status.velocity_error = (traj_[1].evaluateDeBoorT(exec_time_).head<2>() - odom_velocity_).norm();
+    status.goal_distance = (target_ - odom_pos_.head<2>()).norm();
+    status.actual_speed = odom_velocity_.norm();
+    status.trajectory_progress = exec_time_ / traj_duration_;
+    status_pub_->publish(status);
   }
 
   void cmdCallback()
@@ -410,6 +462,7 @@ private:
     {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                           "Planner heartbeat missing or stale; stopping and clearing trajectory");
+      report(Status::INTERRUPTED);
       clearTrajectory("planner heartbeat stale");
       publishExecutionFrozen(false);
       publishStop();
@@ -438,16 +491,15 @@ private:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                            "Odometry stale (%.3fs > %.3fs); stopping", odom_age, odom_timeout_);
       // 输入失效时立即停止并遗忘轨迹，恢复后不会重新激活旧命令。
+      report(Status::INTERRUPTED);
       clearTrajectory("odometry input stale");
       publishExecutionFrozen(false);
       publishStop();
       return;
     }
 
-    double dt = (current_time - last_update_time_).seconds();
-    if (dt < 0.0 || dt > 0.2) dt = 0.0;
-    last_update_time_ = current_time;
-
+    // Evaluate the same absolute trajectory clock as the planner.
+    exec_time_ = std::clamp((current_time - accepted_traj_start_time_).seconds(), 0.0, traj_duration_);
     const double t_eval = std::min(exec_time_, traj_duration_);
     Eigen::Vector3d pos_des = traj_[0].evaluateDeBoorT(t_eval);
 
@@ -464,14 +516,18 @@ private:
     else
       yaw_command = std::clamp(kp_yaw_ * normalizeAngle(desired_yaw - odom_yaw_), -max_vyaw_, max_vyaw_);
 
+    const bool near = final_segment_ && (target_ - odom_pos_.head<2>()).norm() < finish_dist_;
     // ---- 平移：世界系前馈 + 比例反馈，再按实际机身 yaw 旋转到机体系 ----
-    exec_time_ = std::min(traj_duration_, exec_time_ + dt);
-    pos_des = traj_[0].evaluateDeBoorT(exec_time_);
     const Eigen::Vector3d vel_des = traj_[1].evaluateDeBoorT(exec_time_);
     const Eigen::Vector2d pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
-    const Eigen::Vector2d vel_world = clampNorm(
+    Eigen::Vector2d desired = clampNorm(
         Eigen::Vector2d(vel_des.x(), vel_des.y()) + kp_pos_ * pos_error,
-        std::max(max_vx_, max_vy_));
+        max_speed_);
+    if (near) desired.setZero();
+    // Normal tracking only. Revocation, expiration and input loss bypass the ramp.
+    const double dt = std::clamp((current_time - last_command_time_).seconds(), 0.0, 0.05);
+    const Eigen::Vector2d vel_world =
+        last_command_ + clampNorm(desired - last_command_, max_acc_ * dt);
     const double c = std::cos(odom_yaw_);
     const double s = std::sin(odom_yaw_);
     geometry_msgs::msg::Twist command;
@@ -479,21 +535,27 @@ private:
     command.linear.y = std::clamp(-s * vel_world.x() + c * vel_world.y(), -max_vy_, max_vy_);
     command.angular.z = yaw_command;
 
-    if (exec_time_ >= traj_duration_ && pos_error.norm() < finish_dist_)
+    const bool reached = near && odom_velocity_.norm() < finish_speed_;
+    if (reached || exec_time_ >= traj_duration_)
     {
-      // 到点是本条轨迹的终结状态。仅本周期归零会在遥控移开后再次追踪旧终点。
+      // Expiration is a request for a fresh plan, never open-ended terminal correction.
+      report(reached ? Status::REACHED : Status::EXPIRED);
       completed_traj_start_time_ = accepted_traj_start_time_;
       have_completed_trajectory_ = true;
-      clearTrajectory("trajectory completed; waiting for a new trajectory");
+      clearTrajectory(reached ? "goal reached" : "trajectory expired");
       publishExecutionFrozen(false);
       publishStop();
       return;
     }
+    report(Status::TRACKING);
 
     if (!yaw_candidate_enabled_)
       command.angular.z = 0.0;
 
     publishExecutionFrozen(false);
+    last_command_ << c * command.linear.x - s * command.linear.y,
+                     s * command.linear.x + c * command.linear.y;
+    last_command_time_ = current_time;
     cmd_vel_pub_->publish(command);
   }
 
@@ -507,6 +569,16 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr reset_sub_;
   rclcpp::Subscription<scan_planner_msgs::msg::TaskAuthorization>::SharedPtr task_active_sub_;
+  rclcpp::Publisher<Status>::SharedPtr status_pub_;
+  scan_planner_msgs::msg::Bspline::ConstSharedPtr pending_;
+  uint32_t trajectory_task_id_{0};
+  uint64_t reference_version_{0};
+  bool final_segment_{false};
+  Eigen::Vector2d target_{Eigen::Vector2d::Zero()}, odom_velocity_{Eigen::Vector2d::Zero()};
+  std::string odom_frame_;
+  double finish_speed_, max_speed_, max_acc_;
+  Eigen::Vector2d last_command_{Eigen::Vector2d::Zero()};
+  rclcpp::Time last_command_time_{0, 0, RCL_ROS_TIME};
   uint32_t last_task_id_{0};    // 见过的最大任务编号
   uint32_t revoked_up_to_{0};   // 已撤销到的编号；只有更大编号的授权才放行
   bool task_active_{false};
@@ -524,8 +596,8 @@ private:
   double odom_yaw_{0.0};
   double hold_yaw_{0.0};
   double exec_time_{0.0};
-  rclcpp::Time last_update_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time last_odom_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time planner_epoch_{0, 0, RCL_ROS_TIME};
   rclcpp::Time cancel_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time accepted_traj_start_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time completed_traj_start_time_{0, 0, RCL_ROS_TIME};

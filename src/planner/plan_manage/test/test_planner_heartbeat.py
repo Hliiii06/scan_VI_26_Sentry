@@ -64,6 +64,8 @@ def test_stale_planner_stops_and_does_not_resume_old_trajectory(tmp_path):
         task_pub.publish(task)
         curve = Bspline()
         curve.order = 3
+        curve.task_id = 1
+        curve.traj_id = len(commands) + 1
         curve.start_time = node.get_clock().now().to_msg()
         curve.pos_pts = [Point(x=1.0) for _ in range(6)]
         curve.knots = [0.1 * (i - 3) for i in range(10)]

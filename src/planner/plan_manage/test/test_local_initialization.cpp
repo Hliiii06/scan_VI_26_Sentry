@@ -93,7 +93,7 @@ TEST(LocalInitialization, ShortTargetsAndChangingHeadingRemainFeasible)
     scan_planner::SCANPlannerManager manager;
     manager.initPlanModules(node.get(), visualization);
     const Eigen::Vector3d start(0, 0, 0.2), zero = Eigen::Vector3d::Zero();
-    for (const double distance : {0.5, 1.0, 1.2, 1.8, 2.0})
+    for (const double distance : {0.151, 0.18, 0.2, 0.5, 1.0, 1.2, 1.8, 2.0})
     {
       SCOPED_TRACE(distance);
       const Eigen::Vector3d goal(distance, 0, 0.2);
@@ -103,6 +103,17 @@ TEST(LocalInitialization, ShortTargetsAndChangingHeadingRemainFeasible)
       const auto &curve = manager.local_data_.position_traj_;
       for (double t = 0; t <= manager.local_data_.duration_; t += 0.05)
         EXPECT_NEAR(curve.evaluateDeBoorT(t).z(), start.z(), 1e-6);
+    }
+    // Check XY norm, including diagonal travel and an independently changing Z.
+    ASSERT_TRUE(manager.reboundReplan(start, zero, zero, {1.02, 1.02, 0.4}, zero, true, false));
+    auto &traj = manager.local_data_;
+    auto jerk = traj.acceleration_traj_.getDerivative();
+    for (int i = 0; i <= 1000; ++i)
+    {
+      const double t = traj.duration_ * i / 1000.0;
+      EXPECT_LE(traj.velocity_traj_.evaluateDeBoorT(t).head<2>().norm(), 0.5 + 1e-8);
+      EXPECT_LE(traj.acceleration_traj_.evaluateDeBoorT(t).head<2>().norm(), 0.5 + 1e-8);
+      EXPECT_LE(jerk.evaluateDeBoorT(t).head<2>().norm(), 4.0 + 1e-8);
     }
     // Requesting random initialization must not create a vertical obstacle-avoidance trajectory.
     const bool randomized = manager.reboundReplan(start, zero, zero, {2, 0, 0.2}, zero, true, true);

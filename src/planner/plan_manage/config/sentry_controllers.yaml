@@ -19,7 +19,9 @@
     max_vx: 0.5
     max_vy: 0.5
     max_vyaw: 1.5
+    max_acc: 0.5  # 实车 launch 从规划器同步 XY 合加速度
     finish_dist: 0.15
+    finish_speed: 0.1
 
     # 里程计新鲜度：超过该时间没有新 odom 立即停车并遗忘旧轨迹。
     odom_timeout: 0.5

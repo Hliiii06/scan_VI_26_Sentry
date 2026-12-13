@@ -68,12 +68,6 @@ namespace scan_planner
     double body_height_{0.125};
 
     void updateTrajInfo(const UniformBspline &position_traj, const rclcpp::Time time_now);
-    bool checkDynamicFeasibility(UniformBspline position_traj);
-
-    void reparamBspline(UniformBspline &bspline, vector<Eigen::Vector3d> &start_end_derivative, double ratio, Eigen::MatrixXd &ctrl_pts, double &dt,
-                        double &time_inc);
-
-    bool refineTrajAlgo(UniformBspline &traj, vector<Eigen::Vector3d> &start_end_derivative, double ratio, double &ts, Eigen::MatrixXd &optimal_control_points);
 
     // !SECTION stable
 
