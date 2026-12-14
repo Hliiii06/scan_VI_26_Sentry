@@ -1,10 +1,13 @@
 # rebuild 第一阶段实车验收
 
 本阶段从 `feature/adapt_27_Nav` 的 `b5c84f7` 开始。全局规划器继续以 2 Hz 发布
-`ReferencePath`。相同内容的 NORMAL 仍会触发局部规划。恢复锁存、RECOVERY 编号匹配和
-`RecoveryStatus` 接口沿用原协议。全局端仍需在任务结束时停止发布，取消时先停发再 reset。
+`ReferencePath`。相同内容的 NORMAL 仍会触发局部规划。恢复锁存仍沿用原协议，RECOVERY 需要同时匹配全局任务编号和恢复编号。全局端仍需在任务结束时停止发布，取消时先停发再 reset。
 
 ## 部署范围
+
+`ReferencePath` 和 `RecoveryStatus` 均新增 `uint64 mission_id`。全局发布端也要重新编译，
+每个导航任务分配一个非零、严格递增的编号，普通更新和恢复沿用同一编号。
+全局端单独重启时也要延续编号。详见 [全局接入说明](README.md#mode-3-全局任务编号)。
 
 `scan_planner_msgs/msg/Bspline` 新增 `task_id`、`reference_version`、`final_segment`、
 `target`，并新增 `ExecutionStatus`。规划器和控制器必须使用同一次构建的消息包。
@@ -18,6 +21,8 @@
 ```bash
 ./build.sh
 source install/setup.bash
+ros2 interface show scan_planner_msgs/msg/ReferencePath
+ros2 interface show scan_planner_msgs/msg/RecoveryStatus
 ros2 interface show scan_planner_msgs/msg/ExecutionStatus
 ```
 
@@ -30,7 +35,7 @@ ros2 interface show scan_planner_msgs/msg/ExecutionStatus
 |---|---:|---|
 | fsm.finish_dist | 0.15 m | 最终目标 XY 误差须小于此值 |
 | fsm.finish_speed | 0.10 m/s | 实测 XY 合速度须小于此值 |
-| fsm.handoff_distance | 0.15 m | Mode 3 轨迹衔接允许的位置误差，也用于判断旧末点与新路径的 XY 距离 |
+| fsm.handoff_distance | 0.15 m | Mode 3 轨迹衔接允许的位置误差 |
 | fsm.handoff_velocity | 0.25 m/s | Mode 3 新旧轨迹衔接允许的速度矢量误差 |
 | manager.max_vel | 0.50 m/s | 实车启动时与 max_vx、max_vy 取最小值，规划和控制共用 |
 | manager.max_acc | 0.50 m/s² | 样条合加速度和正常跟踪的世界系速度变化率上限 |
@@ -56,15 +61,17 @@ ros2 interface show scan_planner_msgs/msg/ExecutionStatus
 目标提交时若车辆已在容差内并停稳，FSM 可以直接完成，不发布样条。
 执行状态描述局部段，全局任务完成仍由上游判断。
 
-### Mode 3 滚动路径
+### Mode 3 完整路径刷新
 
-全局端只发送前方一段路径时，车速为 0.36 m/s、更新频率为 2 Hz，路径末点每次约前移
-0.18 m，超过默认到点容差。此时 FSM 检查旧末点能否投影到新路径的线段上，且横向误差
-在 `fsm.handoff_distance` 内。若新路径沿该段继续延伸，末点也没有朝车身折返，
-则保留执行授权，仍按新路径重规划。否则会记录 `NORMAL replaces route` 并撤销旧授权。
+全局端每 0.5 s 发布从当前车位到任务终点的完整路径，每次更新源时间戳。
+同编号的改道只更新参考，换编号即使终点不变也会先撤销旧授权。
+到达或 reset 后，同编号的 NORMAL 不会重新授权。
 
-`ReferencePath` 没有全局任务编号，几何判断无法区分沿同一路线延伸的新任务。
-若切换任务必须先停车，请先停发旧路径并 reset，再发布新路径。
+实车配置使用 `manager.reference_path_tracking=false`。误差在限值内且旧轨迹有效时，
+新轨迹沿用旧轨迹的瞬时状态，并尝试用一小段旧轨迹初始化。调试日志
+`Reusing local trajectory prefix` 表示使用了该初值，最终轨迹仍需优化和校验。
+若指令仍有周期性下降，核对同一时刻的 `tracking_error`、`velocity_error` 和实测速度，
+区分撤权停车与跟踪误差超限后从实测状态重新起步。
 
 ## 验收顺序
 
@@ -84,7 +91,8 @@ ros2 bag record /sentry_scan/body_pose /sentry_scan/task/path_in \
 | Mode 1 换目标 | 旧任务撤权。新任务局部规划失败期间不继续执行旧段 |
 | Mode 2 逐点执行 | 时间耗尽不会跳过未到达的航点。中间航点沿用 waypoint_reached_distance |
 | Mode 3 持续 2 Hz | 保持路线更新。旧段过期或任一衔接误差超限时，新段起点回到实测位置 |
-| Mode 3 滚动末点 | 直线巡航时末点每次前移约 0.18 m，reference_version 递增、task_id 不变，/cmd_vel 不随路径刷新周期性归零。反向换目标时撤销旧授权 |
+| Mode 3 同任务改道 | mission_id 不变，正常巡航时 reference_version 递增，task_id 不变，/cmd_vel 不随刷新周期性归零 |
+| Mode 3 同终点换任务 | 新编号先撤销旧授权，旧编号迟到不会改变新任务。新任务规划成功后获得新 task_id |
 | Mode 3 末端 | 到达且停稳后撤权。停止上游路线发布后，无旧轨迹纠偏 |
 | 斜向及变向 | 合速度不超过配置值，关注起步、换段、减速和耗时变化 |
 | 取消与恢复 | reset 后旧轨迹不能复活。锁存期间 NORMAL 和错误编号的恢复候选不能放行 |

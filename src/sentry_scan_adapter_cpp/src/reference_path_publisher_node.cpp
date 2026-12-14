@@ -62,6 +62,7 @@ class ReferencePathPublisher : public rclcpp::Node {
       path.poses.push_back(pose);
     }
     scan_planner_msgs::msg::ReferencePath message;
+    message.mission_id = mission_id_;
     message.path = std::move(path);
     path_pub_->publish(message);
   }
@@ -69,6 +70,8 @@ class ReferencePathPublisher : public rclcpp::Node {
   double now_s() { return get_clock()->now().seconds(); }
 
   std::string frame_id_;
+  // One configured route per process. All timer ticks belong to this mission.
+  const uint64_t mission_id_{static_cast<uint64_t>(rclcpp::Clock(RCL_SYSTEM_TIME).now().nanoseconds())};
   std::vector<double> waypoints_;
   double publish_delay_sec_{}, publish_period_sec_{};
   bool odom_seen_{false};

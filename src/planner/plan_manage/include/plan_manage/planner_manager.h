@@ -37,6 +37,7 @@ namespace scan_planner
 
     void initPlanModules(rclcpp::Node *node, PlanningVisualization::Ptr vis = nullptr);
     // Mode3's current global-reference segment, already expressed in the planning frame.
+    bool referencePathTracking() const { return reference_path_tracking_; }
     void setLocalReferencePath(const std::vector<Eigen::Vector3d> &path);
 
     PlanParameters pp_;

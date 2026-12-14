@@ -90,6 +90,7 @@ class TestReferencePathPublisher(unittest.TestCase):
                 odom_publisher.publish(Odometry())
                 executor.spin_once(timeout_sec=0.05)
             self.assertEqual(len(received), 1)
+            self.assertGreater(received[0].mission_id, 0)
             self.assertEqual(len(received[0].path.poses), 2)
             self.assertEqual(received[0].path.header.frame_id, "world")
             self.assertAlmostEqual(received[0].path.poses[-1].pose.position.x, 1.0)

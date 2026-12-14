@@ -234,7 +234,7 @@ def test_super_lio_mode3_produces_control_commands(driver, stall_planner):
         pose.pose.position.x = x
         pose.pose.orientation.w = 1.0
         path.poses.append(pose)
-    path_pub.publish(ReferencePath(type=ReferencePath.NORMAL, path=path))
+    path_pub.publish(ReferencePath(type=ReferencePath.NORMAL, mission_id=101, path=path))
     driver.wait(lambda: trajectories and any(abs(c.linear.x) > 0.01 for c in commands),
                 feed=driver.feed)
     assert all(c.angular.z == 0.0 and c.linear.z == 0.0 for c in commands)

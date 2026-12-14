@@ -108,7 +108,7 @@ def plan_reference(tmp_path, with_obstacle, reference_tracking=True):
             pose.pose.position.x, pose.pose.position.y = float(x), float(y)
             pose.pose.orientation.w = 1.0
             path.poses.append(pose)
-        path_pub.publish(ReferencePath(type=ReferencePath.NORMAL, path=path))
+        path_pub.publish(ReferencePath(type=ReferencePath.NORMAL, mission_id=101, path=path))
         driver.wait(lambda: trajectories and any(m.id == 0 and m.points for m in global_markers),
                     timeout=12.0, feed=feed)
         curve = sample_bspline(trajectories[0])

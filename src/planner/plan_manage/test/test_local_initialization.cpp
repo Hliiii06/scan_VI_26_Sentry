@@ -63,7 +63,7 @@ TEST(LocalInitialization, ExpiredTrajectoryUsesFreshPolynomialInsteadOfEmptyTail
     scan_planner::SCANPlannerManager manager;
     manager.initPlanModules(node.get(), visualization);
     const Eigen::Vector3d start(0, 0, 0.2), goal(2, 0, 0.2), zero = Eigen::Vector3d::Zero();
-    // Warm-up clears the function's first-call flag so the next call exercises reuse.
+    // Seed a previous local plan so the next call exercises the expiry check.
     ASSERT_TRUE(manager.reboundReplan(start, zero, zero, goal, zero, true, false));
     Eigen::MatrixXd stationary(3, 6);
     for (int i = 0; i < 6; ++i) stationary.col(i) = start;

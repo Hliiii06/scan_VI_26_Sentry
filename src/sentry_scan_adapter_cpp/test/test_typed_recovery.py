@@ -58,22 +58,25 @@ def test_envelope_survives_frame_conversion_and_invalid_input_is_rejected(tmp_pa
             pose.pose.position.x = x
             pose.pose.orientation.w = 1.0
             path.poses.append(pose)
-        pub.publish(ReferencePath(type=ReferencePath.RECOVERY, recovery_id=42, path=path))
+        pub.publish(ReferencePath(type=ReferencePath.RECOVERY, mission_id=2**40, recovery_id=42, path=path))
         driver.wait(lambda: bool(forwarded))
         message = forwarded[-1]
         assert message.type == ReferencePath.RECOVERY and message.recovery_id == 42
+        assert message.mission_id == 2**40
         assert message.path.header.frame_id == "odom"
         point = message.path.poses[0].pose.position
         assert (point.x, point.y, point.z) == pytest.approx((1, 2, 0.3))
         for bad_type, bad_id in ((9, 0), (ReferencePath.NORMAL, 42), (ReferencePath.RECOVERY, 0)):
-            pub.publish(ReferencePath(type=bad_type, recovery_id=bad_id, path=path))
+            pub.publish(ReferencePath(mission_id=101, type=bad_type, recovery_id=bad_id, path=path))
             driver.spin(0.07)
+        pub.publish(ReferencePath(mission_id=0, path=path))
+        driver.spin(0.1)
         path.header.frame_id = "missing_frame"
-        pub.publish(ReferencePath(path=path))
+        pub.publish(ReferencePath(mission_id=101, path=path))
         driver.spin(0.1)
         path.header.frame_id = "odom"
         path.poses[0].pose.position.x = float("nan")
-        pub.publish(ReferencePath(path=path))
+        pub.publish(ReferencePath(mission_id=101, path=path))
         driver.spin(0.1)
         assert len(forwarded) == 1
     finally:
@@ -90,7 +93,8 @@ def test_builtin_publisher_emits_normal_wrapper(tmp_path):
             "-p", "frame_id:=odom", "-p", "publish_delay_sec:=0.0",
             "-p", "publish_period_sec:=0.1", "-p", "waypoints:=[0.0,0.0,0.0,1.0,0.0,0.2]"])
         driver.wait(lambda: odom_pub.get_subscription_count())
-        driver.wait(lambda: bool(received), feed=lambda: odom_pub.publish(driver.odom()))
+        driver.wait(lambda: len(received) >= 2, feed=lambda: odom_pub.publish(driver.odom()))
+        assert received[0].mission_id == received[1].mission_id != 0
         message = received[-1]
         assert message.type == ReferencePath.NORMAL and message.recovery_id == 0
         assert message.path.header.frame_id == "odom" and len(message.path.poses) == 2
@@ -150,7 +154,7 @@ def test_normal_updates_temporary_stop_and_correlated_recovery(tmp_path, trackin
                 feed()
                 driver.spin(0.05)
 
-        def route(bend=False, kind=ReferencePath.NORMAL, recovery_id=0):
+        def route(bend=False, kind=ReferencePath.NORMAL, recovery_id=0, mission=101):
             path = NavPath()
             path.header.frame_id = "odom"
             path.header.stamp = driver.node.get_clock().now().to_msg()
@@ -163,7 +167,7 @@ def test_normal_updates_temporary_stop_and_correlated_recovery(tmp_path, trackin
                 pose.pose.position.x, pose.pose.position.y = float(x), float(y)
                 pose.pose.orientation.w = 1.0
                 path.poses.append(pose)
-            return ReferencePath(type=kind, recovery_id=recovery_id, path=path)
+            return ReferencePath(type=kind, mission_id=mission, recovery_id=recovery_id, path=path)
 
         def globals_count():
             return sum(m.id == 0 and bool(m.points) for m in markers)
@@ -221,6 +225,7 @@ def test_normal_updates_temporary_stop_and_correlated_recovery(tmp_path, trackin
         driver.wait(lambda: bool(required()), feed=feed)
         spin(0.2)
         request = required()[-1]
+        assert request.mission_id == 101
         assert request.recovery_id != 0 and request.header.frame_id == "odom"
         assert request.current_body_pose.position.x == pytest.approx(position_x)
         assert request.goal_ground.x == pytest.approx(4.0)
@@ -246,11 +251,16 @@ def test_normal_updates_temporary_stop_and_correlated_recovery(tmp_path, trackin
         measured_speed = 0.0
         spin(0.2)
         assert len(curves) == before
+        # A different mission cannot use the current mission's recovery token.
+        pub.publish(route(True, ReferencePath.RECOVERY, request.recovery_id, mission=102))
+        spin(0.25)
+        assert len(curves) == before
         old_normal = route()
         pub.publish(route(True, ReferencePath.RECOVERY, request.recovery_id))
         driver.wait(lambda: len(curves) > before and any(s.state == RecoveryStatus.RESUMED for s in statuses),
                     timeout=10, feed=feed)
         assert abs(sample_bspline(curves[before], 2)[0, 0] - position_x) < 0.1
+        assert statuses[-1].mission_id == 101
         assert statuses[-1].state == RecoveryStatus.RESUMED and statuses[-1].recovery_id == request.recovery_id
         spin(0.1)
         global_before = globals_count()
@@ -275,11 +285,15 @@ def test_normal_updates_temporary_stop_and_correlated_recovery(tmp_path, trackin
         assert len(curves) == before
         reset_pub.publish(Bool(data=True))
         driver.wait(lambda: statuses[-1].state == RecoveryStatus.CANCELLED, feed=feed)
+        assert statuses[-1].mission_id == 101
         assert statuses[-1].recovery_id == second.recovery_id
         pub.publish(route(True, ReferencePath.RECOVERY, second.recovery_id))
         spin(0.2)
         assert len(curves) == before
         pub.publish(route())
+        spin(0.25)
+        assert len(curves) == before
+        pub.publish(route(mission=102))
         driver.wait(lambda: len(curves) > before, timeout=10, feed=feed)
     finally:
         driver.close()

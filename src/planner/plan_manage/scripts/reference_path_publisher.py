@@ -2,6 +2,7 @@
 """Publish one configured 3D reference path after odometry is available."""
 
 import math
+import time
 
 import rclpy
 from geometry_msgs.msg import PoseStamped
@@ -88,7 +89,8 @@ class ReferencePathPublisher(Node):
         message = build_path_message(
             self.waypoints, self.frame_id, self.get_clock().now().to_msg()
         )
-        self.path_publisher.publish(ReferencePath(type=ReferencePath.NORMAL, path=message))
+        self.path_publisher.publish(ReferencePath(
+            type=ReferencePath.NORMAL, mission_id=time.time_ns(), path=message))
         self.published = True
         self.timer.cancel()
         self.get_logger().info(

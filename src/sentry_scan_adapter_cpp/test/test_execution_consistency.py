@@ -14,8 +14,8 @@ from test_mode3_reference_tracking import sample_bspline
 from test_super_lio_inputs import Driver
 
 
-@pytest.mark.parametrize("mode,rolling", [(1, False), (2, False), (3, False), (3, True)])
-def test_execution_consistency(tmp_path, mode, rolling):
+@pytest.mark.parametrize("mode,mission_updates", [(1, False), (2, False), (3, False), (3, True)])
+def test_execution_consistency(tmp_path, mode, mission_updates):
     d = Driver(tmp_path)
     curves, statuses, commands, grants, updates = [], [], [], [], []
     try:
@@ -38,13 +38,18 @@ def test_execution_consistency(tmp_path, mode, rolling):
             if exe == "scan_planner_node":
                 params.update({"fsm.navi_mode": mode, "grid_map.frame_id": "odom",
                                "grid_map.body_height": 0.075, "grid_map.strict_sensor_pairing": True})
+                if mission_updates:
+                    params["manager.reference_path_tracking"] = False
                 if mode == 2:
                     params["fsm.waypoints"] = [0.6, 0.0, 0.075, 1.4, 0.0, 0.075]
             else:
                 params["yaw_candidate_enabled"] = False
             cfg = tmp_path / filename
             cfg.write_text(yaml.safe_dump({"/**": {"ros__parameters": params}}))
-            d.start("scan_planner", exe, ["--params-file", str(cfg)])
+            args = ["--params-file", str(cfg)]
+            if mission_updates and exe == "scan_planner_node":
+                args.extend(["--log-level", "debug"])
+            d.start("scan_planner", exe, args)
 
         def pose(x):
             msg = PoseStamped()
@@ -64,41 +69,64 @@ def test_execution_consistency(tmp_path, mode, rolling):
         d.wait(lambda: updates and commands, feed=d.feed)
         if mode == 3:
             d.wait(lambda: route.get_subscription_count(), feed=d.feed)
-            if rolling:
-                # The upstream destination stays fixed, but only the next 2 m of
-                # the route are sent. At cruising speed the tail moves > 0.15 m.
-                def update(start, end):
+            if mission_updates:
+                # Full paths from the latest body position to a fixed endpoint.
+                def update(start, end, mission=101):
                     path = NavPath(header=pose(start).header, poses=[pose(start), pose(end)])
-                    route.publish(ReferencePath(path=path))
+                    route.publish(ReferencePath(mission_id=mission, path=path))
+                    return path
 
-                update(0.0, 2.0)
+                update(0.0, 3.0, mission=0)
+                spin(0.15)
+                assert not curves
+                first_path = update(0.0, 3.0)
                 d.wait(lambda: curves and commands[-1].linear.x > 0.12, feed=d.feed)
                 task = curves[-1].task_id
-                commands.clear()
                 grants.clear()
-                x = 0.0
+                x = speed = 0.0
+                previous = time.monotonic()
+                start = previous
+                samples = []
                 for i in range(1, 7):
-                    for _ in range(10):
-                        x += 0.018
-                        d.feed(x, 0.36)
-                        d.spin(0.05)
-                    update(x, x + 2.0)
+                    while time.monotonic() < start + i * 0.5:
+                        now = time.monotonic()
+                        dt, previous = now - previous, now
+                        samples.append(commands[-1].linear.x)
+                        speed += (samples[-1] - speed) * min(1.0, dt / 0.1)
+                        x += speed * dt
+                        d.feed(x, speed)
+                        d.spin(0.02)
+                    update(x, 3.0)
                     d.wait(lambda: curves[-1].reference_version == i + 1,
-                           feed=lambda: d.feed(x, 0.36))
+                           feed=lambda: d.feed(x, speed))
                     assert curves[-1].task_id == task
-                    assert curves[-1].target.x == pytest.approx(x + 2.0)
                 assert not any(not g.active for g in grants)
-                assert commands and min(c.linear.x for c in commands) > 0.05
-                # A real reversal must still revoke the old execution grant.
-                update(x, x - 1.0)
+                assert min(samples) > 0.05
+                assert "Reusing local trajectory prefix" in (tmp_path / "scan_planner_node.log").read_text()
+
+                # A revised route within this mission need not contain the old endpoint.
+                update(x, 2.5)
+                d.wait(lambda: curves[-1].reference_version == 8, feed=lambda: d.feed(x, speed))
+                assert curves[-1].task_id == task
+                assert curves[-1].target.x == pytest.approx(2.5)
+                # A new mission must revoke even with identical geometry.
+                update(x, 2.5, mission=102)
                 d.wait(lambda: curves[-1].task_id > task and
                        any(not g.active and g.task_id == task for g in grants),
                        feed=lambda: d.feed(x))
-                d.wait(lambda: commands[-1].linear.x < -0.05, feed=lambda: d.feed(x))
+                next_task = curves[-1].task_id
+                update(x, x - 1.0, mission=101)
+                spin(0.15, x)
+                route.publish(ReferencePath(mission_id=102, path=first_path))
+                spin(0.15, x)
+                assert curves[-1].task_id == next_task and curves[-1].reference_version == 9
+                update(x, x - 1.0, mission=103)
+                d.wait(lambda: curves[-1].task_id > next_task and commands[-1].linear.x < -0.05,
+                       feed=lambda: d.feed(x))
                 return
             for i in range(8):
                 path = NavPath(header=pose(0.0).header, poses=[pose(0.8*k) for k in range(6)])
-                route.publish(ReferencePath(path=path))
+                route.publish(ReferencePath(mission_id=101, path=path))
                 spin(0.5)
                 assert len(curves) == i + 1
                 assert curves[-1].task_id == curves[0].task_id
@@ -117,7 +145,7 @@ def test_execution_consistency(tmp_path, mode, rolling):
                 d.feed(x, speed)
                 if now >= next_route:
                     path = NavPath(header=pose(x).header, poses=[pose(x), pose(1.8)])
-                    route.publish(ReferencePath(path=path))
+                    route.publish(ReferencePath(mission_id=102, path=path))
                     next_route = now + 0.5
                 d.spin(0.02)
                 if x > 1.65 and abs(speed) < 0.1 and grants and not grants[-1].active:
@@ -125,6 +153,12 @@ def test_execution_consistency(tmp_path, mode, rolling):
             assert abs(x - 1.8) < 0.15, (x, speed)
             assert abs(speed) < 0.1 and not grants[-1].active
             assert max(abs(cmd.linear.x) for cmd in commands) <= 0.500001
+            # No revival by a late refresh after arrival, even with a fresh stamp.
+            count = len(curves)
+            path = NavPath(header=pose(x).header, poses=[pose(x), pose(3.0)])
+            route.publish(ReferencePath(mission_id=102, path=path))
+            spin(0.25, x)
+            assert len(curves) == count and not grants[-1].active
             return
 
         if mode == 2:

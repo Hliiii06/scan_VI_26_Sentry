@@ -225,12 +225,13 @@ namespace scan_planner
     // 是否开启全局贴合
     const bool use_reference = reference_path_tracking_ && local_reference_path_.size() >= 2;
     bspline_optimizer_rebound_->setReferencePath(use_reference ? local_reference_path_ : std::vector<Eigen::Vector3d>{});
-    static bool flag_first_call = true, flag_force_polynomial = false;
     bool flag_regenerate = false;
     do
     {
       point_set.clear();
       start_end_derivatives.clear();
+      // A rejected prefix falls back once within this call, never across missions.
+      if (flag_regenerate) flag_polyInit = true;
       flag_regenerate = false;
 
       // 开全局贴合时的分支
@@ -255,14 +256,9 @@ namespace scan_planner
         ts = duration / segments;
         point_set = resampleReferencePath(route, segments + 1);
         start_end_derivatives = {start_vel, local_target_vel, start_acc, Eigen::Vector3d::Zero()};
-        flag_first_call = false;
-        flag_force_polynomial = false;
       }
-      else if (flag_first_call || flag_polyInit || flag_force_polynomial /*|| ( start_pt - local_target_pt ).norm() < 1.0*/) // Initial path generated from a min-snap traj by order.
+      else if (flag_polyInit || flag_randomPolyTraj || local_data_.traj_id_ == 0)
       {
-        flag_first_call = false;
-        flag_force_polynomial = false;
-
         PolynomialTraj gl_traj;
 
         double dist = (start_pt - local_target_pt).norm();
@@ -340,29 +336,28 @@ namespace scan_planner
       else // Initial path generated from previous trajectory.
       {
         const double t_cur = (node_->now() - local_data_.start_time_).seconds();
-        // Failed replans can consume the entire old trajectory. Never index an empty tail.
-        if (!std::isfinite(t_cur) || !std::isfinite(local_data_.duration_) ||
-            t_cur < 0.0 || t_cur >= local_data_.duration_ ||
-            std::ceil((local_data_.duration_ - t_cur) / ts) + 1 > kMaxInitializationPoints)
+        // Reuse at most one sampling interval. The rest must follow the latest
+        // local target, which may have moved around an obstacle in this mission.
+        const double tail_t = t_cur + ts;
+        if (!std::isfinite(tail_t) || !std::isfinite(local_data_.duration_) ||
+            t_cur < 0.0 || tail_t >= local_data_.duration_)
         {
-          RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                              "Old local trajectory is expired or too long; using polynomial initialization");
-          flag_force_polynomial = true;
           flag_regenerate = true;
           continue;
         }
 
-        std::vector<Eigen::Vector3d> segment_point;
-        const int count = static_cast<int>(std::ceil((local_data_.duration_ - t_cur) / ts));
-        for (int i = 0; i <= count; ++i)
-          segment_point.push_back(local_data_.position_traj_.evaluateDeBoorT(
-              std::min(t_cur + i * ts, local_data_.duration_)));
-
-        const double tail_t = local_data_.duration_;
+        const Eigen::Vector3d splice = local_data_.position_traj_.evaluateDeBoorT(tail_t);
+        const double remaining = (local_target_pt - splice).head<2>().norm();
+        if (!splice.allFinite() || remaining < pp_.ctrl_pt_dist ||
+            remaining >= (local_target_pt - start_pt).head<2>().norm())
+        {
+          flag_regenerate = true;
+          continue;
+        }
+        std::vector<Eigen::Vector3d> segment_point{start_pt, splice};
         const double poly_time = (segment_point.back() - local_target_pt).norm() / pp_.max_vel_ * 2;
         if (!std::isfinite(poly_time) || std::ceil(poly_time / ts) + segment_point.size() + 1 > kMaxInitializationPoints)
         {
-          flag_force_polynomial = true;
           flag_regenerate = true;
           continue;
         }
@@ -380,17 +375,17 @@ namespace scan_planner
         if (!sampleInitialPolyline(segment_point, pp_.ctrl_pt_dist, point_set, sample_error))
         {
           RCLCPP_WARN(node_->get_logger(), "Unable to reuse trajectory: %s", sample_error.c_str());
-          flag_force_polynomial = true;
           flag_regenerate = true;
           continue;
         }
-        start_end_derivatives = {local_data_.velocity_traj_.evaluateDeBoorT(t_cur), local_target_vel,
-                                 local_data_.acceleration_traj_.evaluateDeBoorT(t_cur), Eigen::Vector3d::Zero()};
+        // Keep the FSM's common handoff time for position and derivatives.
+        start_end_derivatives = {start_vel, local_target_vel, start_acc, Eigen::Vector3d::Zero()};
         if (point_set.size() > pp_.planning_horizon_ / pp_.ctrl_pt_dist * 3)
         {
-          flag_force_polynomial = true;
           flag_regenerate = true;
         }
+        else
+          RCLCPP_DEBUG(node_->get_logger(), "Reusing local trajectory prefix (%.3f s)", ts);
       }
     } while (flag_regenerate);
 

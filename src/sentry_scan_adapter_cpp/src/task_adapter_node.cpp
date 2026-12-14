@@ -203,10 +203,11 @@ class TaskAdapter : public rclcpp::Node {
   // mode3 路径发布
   void on_path(const scan_planner_msgs::msg::ReferencePath::SharedPtr envelope) {
     using Reference = scan_planner_msgs::msg::ReferencePath;
-    if ((envelope->type != Reference::NORMAL && envelope->type != Reference::RECOVERY) ||
+    if (envelope->mission_id == 0 ||
+        (envelope->type != Reference::NORMAL && envelope->type != Reference::RECOVERY) ||
         (envelope->type == Reference::NORMAL && envelope->recovery_id != 0) ||
         (envelope->type == Reference::RECOVERY && envelope->recovery_id == 0)) {
-      RCLCPP_WARN(get_logger(), "path rejected: invalid type/recovery_id");
+      RCLCPP_WARN(get_logger(), "path rejected: invalid mission_id/type/recovery_id");
       return;
     }
     const auto *msg = &envelope->path;
@@ -242,6 +243,7 @@ class TaskAdapter : public rclcpp::Node {
     // 发布给SCAN的initial_path
     Reference transformed;
     transformed.type = envelope->type;
+    transformed.mission_id = envelope->mission_id;
     transformed.recovery_id = envelope->recovery_id;
     transformed.path = std::move(out);
     path_pub_->publish(transformed);

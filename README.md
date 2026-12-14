@@ -45,7 +45,8 @@ RM→SCAN 实车适配层、RViz 配置与启动入口。**不含**仿真包（G
 
 **rebuild 第一阶段** 新增 [实车验收清单](REBUILD_STAGE1.md)。
 内部 `Bspline` 增加授权编号、参考版本和段终点信息，规划器与跟踪器须一起编译、部署和重启。
-对接全局规划器的 `ReferencePath`、`RecoveryStatus` 及 2 Hz 更新方式保持不变。
+全局端仍按 2 Hz 发送完整路径。`ReferencePath` 和 `RecoveryStatus` 新增 `uint64 mission_id`，
+全局规划器和 SCAN 必须使用同一版 `scan_planner_msgs` 重新编译、部署和重启。
 
 控制器通过 `planning/execution_status` 反馈执行状态。最终段实际 XY 误差小于
 0.15 m 且实测平移速度小于 0.1 m/s 时报告到达，FSM 复核实测状态并撤权。
@@ -138,6 +139,8 @@ ros2 launch sentry_scan_adapter_cpp sentry_scan_shadow.launch.py start_rviz:=tru
 | `controller_cmdvel_topic` | `/cmd_vel` | 跟踪器输出去向（本副本默认直连底盘） |
 | `shadow_guard` / `cmd_gate` / `input_gate` | 无 | 本副本已移除这些安全节点 |
 
+### Mode 3 全局任务编号
+
 Mode 3 接入全局规划时，沿用原有底盘输出等参数，增加 `navi_mode:=3`，省略
 `reference_path_file`。全局规划器向 `/sentry_scan/task/path_in` 周期发布
 `scan_planner_msgs/msg/ReferencePath`；内部 `/sentry_scan/initial_path` 也使用此类型。
@@ -152,14 +155,27 @@ SCAN 未增加任何内部定时全局重规划，也未改变 `fsm.max_replan_f
 uint8 NORMAL=0
 uint8 RECOVERY=1
 uint8 type
+uint64 mission_id
 uint64 recovery_id
 nav_msgs/Path path
 ```
 
+**全局端为每次导航分配一个非零且严格递增的 `mission_id`。** 同一任务每 0.5 s
+发布从当前车位到真实终点的完整路径，重规划、改道和恢复期间均沿用原编号。
+每次更新都要刷新 `path.header.stamp`，按源时间递增。SCAN 丢弃零编号、旧编号、
+已到达或已取消的编号，以及重复或乱序的 NORMAL 时间戳。
+全局端单独重启时请延续编号，例如持久化计数器。SCAN 进程内保存最近编号，
+重启 SCAN 前应先停止旧任务发布。
+
+新任务即使终点相同也要用更大的编号。通过输入检查后，SCAN 先撤销旧授权，
+等新任务局部规划成功再授权。同一任务内，更新参考路径不撤权，`reference_version`
+仍由 SCAN 维护。局部 `task_id` 只标识执行授权，急停恢复后可能变化。
+锁存期间若要换任务，先停发旧路径并 reset，等收到 CANCELLED 后再发新任务。
+
 | 输入 | `type` / `recovery_id` | 行为 |
 |---|---|---|
 | 普通 2 Hz 更新 | NORMAL / 0 | 更新参考并重规划，跟踪偏差超限时从实际位置和速度起步 |
-| 恢复候选 | RECOVERY / 本次失败编号 | 仅锁存停车期间、编号匹配时接受；规划验证成功后才恢复授权 |
+| 恢复候选 | RECOVERY / 本次失败编号 | 仅锁存停车期间、mission_id 和 recovery_id 都匹配时接受，规划验证成功后才恢复授权 |
 | 锁存期间的 NORMAL、旧编号或重复 RECOVERY | — | 不解除锁存，不发布运动轨迹 |
 
 普通临时急停仍可由本地恢复；临时急停期间的 NORMAL 可以更新参考，但不能直接授权执行。
@@ -174,7 +190,8 @@ nav_msgs/Path path
 | RESUMED=2 | SCAN 已验证局部轨迹并恢复授权 | 同一任务切回 NORMAL / 0，后续更新必须沿用恢复后的路线 |
 | CANCELLED=3 | 等待恢复期间任务被 reset 取消 | 丢弃该恢复请求，停止该任务的路线发布 |
 
-状态消息的 `header.frame_id` 是规划系（实车默认 odom），`current_body_pose` 是实际车体位姿，
+状态消息的 `mission_id` 回传当前全局任务编号，处理状态前应核对编号。
+`header.frame_id` 是规划系（实车默认 odom），`current_body_pose` 是实际车体位姿，
 `goal_ground` 是最近接受的未截短路线终点的地面坐标，`body_height` 是参考点高度，
 `reason` 说明事件原因。若全局在 map 中规划，应按状态时间戳转换坐标。
 恢复编号在每次失败时更新，reset 后不复用，节点启动使用系统时钟初始化序列。
@@ -197,10 +214,11 @@ from rclpy.qos import QoSProfile, DurabilityPolicy
 
 path_pub = node.create_publisher(ReferencePath, '/sentry_scan/task/path_in', 1)
 status_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-# 订阅 /sentry_scan/task/recovery_status，并在回调中保存本次恢复编号。
+# 只处理 mission_id 与当前任务匹配的 /sentry_scan/task/recovery_status。
 # REQUIRED: 针对本次失败计算候选，使用 RECOVERY 和收到的 recovery_id。
 # RESUMED: 切回 NORMAL；CANCELLED: 停止当前任务。
 message = ReferencePath()
+message.mission_id = active_mission_id  # 接收新导航任务时分配一次，2 Hz 刷新时保持不变
 message.type = ReferencePath.RECOVERY if recovering else ReferencePath.NORMAL
 message.recovery_id = pending_recovery_id if recovering else 0
 message.path = candidate_path  # 本帧全局规划结果，包含有效时间戳与坐标系
@@ -233,13 +251,19 @@ ros2 bag record -o slope_debug /sentry_scan/task/path_in /sentry_scan/body_pose 
   /sentry_scan/grid_map/occupancy_inflate /sentry_scan/task/recovery_status /cmd_vel /rosout
 ```
 
-Mode 3 的局部轨迹默认沿当前青色全局参考段采样初始化，并在初次优化中加入参考贴合
+实车配置 `sentry_planner.yaml` 默认关闭 `manager.reference_path_tracking`。
+同任务刷新时，旧轨迹仍有效且实车跟踪误差在限值内，SCAN 继承瞬时位置、速度和加速度，
+并尝试取旧轨迹前方一个采样间隔处的状态，连接最新局部目标，作为重新优化的初值。
+可用轨迹不足、拼接点未靠近新目标或离新目标过近时，回退到多项式初始化。
+碰撞触发的重规划跳过前段复用。超出跟踪误差限值则从实测位置和速度起步。
+
+开启贴合时，Mode 3 沿当前青色全局参考段采样初始化，并在初次优化中加入参考贴合
 软约束；时间细化阶段保持已经避障成功的局部形状，避免重新拉回障碍物中。
 这样减少无障碍时红黄局部轨迹切弯、绕大弧的问题。参考段保持原有
 顺序和 Z 高度形状；主要优化仍调整 XY，碰撞检查与运动约束继续生效，遇障允许偏离。
 实车 `sentry_scan_shadow.launch.py` 的 `reference_path_tracking` 默认留空，跟随 YAML 中的
 `manager.reference_path_tracking`。显式传 `reference_path_tracking:=true/false` 时才覆盖 YAML；
-false 同时关闭参考段初始化与新增贴合代价，恢复原来的局部规划。启动日志打印 YAML 路径、
+false 同时关闭参考段初始化与贴合代价。启动日志打印 YAML 路径、
 开关来源，以及 C++ 实际读取的开关值。修改配置后需重启 launch，重新编译不会改变正在运行的节点。
 可用 `ros2 param get /sentry_scan/scan_planner_node manager.reference_path_tracking` 检查参数，
 并以本次启动日志为准：当前开关在启动时缓存，不支持运行中通过 `ros2 param set` 切换。

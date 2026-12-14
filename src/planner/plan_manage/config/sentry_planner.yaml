@@ -86,8 +86,8 @@
     manager.max_jerk: 4.0
     manager.control_points_distance: 0.2
     manager.planning_horizon: 3.5
-    # Mode3 沿青色全局参考生成局部初值；false 可恢复端点连接的旧行为。
-    manager.reference_path_tracking: true
+    # Mode 3 实车每 0.5 s 刷新完整路径。关闭贴合时，同任务优先尝试复用旧轨迹前段。
+    manager.reference_path_tracking: false
 
     optimization.lambda_smooth: 1.0
     optimization.lambda_collision: 1.0

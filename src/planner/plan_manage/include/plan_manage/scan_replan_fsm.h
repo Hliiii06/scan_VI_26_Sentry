@@ -77,7 +77,7 @@ namespace scan_planner
     std::string self_inflation_frame_id_;
 
     /* planning data */
-    bool trigger_, have_target_, have_odom_, have_new_target_;
+    bool trigger_, have_target_, have_odom_;
     bool preset_started_{false};
     bool rviz_height_ready_;
     bool go2_execution_frozen_;
@@ -123,6 +123,9 @@ namespace scan_planner
     bool task_active_{false};
     using Status = scan_planner_msgs::msg::ExecutionStatus;
     rclcpp::Subscription<Status>::SharedPtr status_sub_;
+    // Keep the last mission ID after reset/completion to reject delayed updates.
+    uint64_t mission_id_{0};
+    bool mission_open_{false};
     uint64_t reference_version_{0};
     uint8_t execution_state_{Status::TRACKING};
     double finish_dist_, finish_speed_, handoff_distance_, handoff_velocity_;
@@ -139,7 +142,7 @@ namespace scan_planner
 
     /* helper functions */
     bool callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj); // front-end and back-end method
-    bool planFromCurrentTraj();
+    bool planFromCurrentTraj(bool allow_reuse = true);
     void setStartStateFromOdomOrCurrentTraj();
 
     /* return value: std::pair< Times of the same state be continuously called, current continuously called state > */
