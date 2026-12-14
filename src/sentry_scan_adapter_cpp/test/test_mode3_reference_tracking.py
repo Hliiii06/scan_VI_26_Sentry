@@ -49,7 +49,7 @@ def distances_to_polyline(points, reference):
     return np.min(np.linalg.norm(points[:, None, :2] - projections, axis=2), axis=1)
 
 
-def plan_reference(tmp_path, with_obstacle, reference_tracking=True):
+def plan_reference(tmp_path, with_obstacle, reference_tracking=True, weight=None):
     tmp_path.mkdir(parents=True, exist_ok=True)
     driver = Driver(tmp_path)
     trajectories, global_markers, occupancy = [], [], []
@@ -72,6 +72,8 @@ def plan_reference(tmp_path, with_obstacle, reference_tracking=True):
                        "grid_map.strict_sensor_pairing": True,
                        "grid_map.sliding_map_size_x": 8.0,
                        "grid_map.sliding_map_size_y": 8.0})
+        if weight is not None:
+            params["optimization.lambda_reference_path"] = weight
         config = tmp_path / "planner.yaml"
         config.write_text(yaml.safe_dump({"/**": {"ros__parameters": params}}))
         driver.start("scan_planner", "scan_planner_node", ["--params-file", str(config)])
@@ -142,9 +144,19 @@ def test_mode3_tracks_reference_and_allows_detour(tmp_path, with_obstacle):
         assert deviations.max() < 0.18, "Local trajectory forms an excessive corner-cutting arc"
 
 
+def test_soft_cost_without_reference_initialization(tmp_path):
+    free, reference = plan_reference(tmp_path / "free", False, False, weight=0.0)
+    soft, same_reference = plan_reference(tmp_path / "soft", False, False, weight=0.1)
+    assert np.allclose(reference, same_reference)
+    assert distances_to_polyline(soft, reference).mean() < 0.7 * distances_to_polyline(free, reference).mean()
+    detour, _ = plan_reference(tmp_path / "obstacle", True, False, weight=0.1)
+    assert np.min(np.linalg.norm(detour[:, :2] - (1.025, 0.025), axis=1)) > 0.26
+    assert np.max(np.abs(detour[:, 1])) > 0.24
+
+
 def test_reference_switch_changes_planning_on_the_same_corner(tmp_path):
-    legacy, legacy_reference = plan_reference(tmp_path / "legacy", False, False)
-    tracking, tracking_reference = plan_reference(tmp_path / "tracking", False, True)
+    legacy, legacy_reference = plan_reference(tmp_path / "legacy", False, False, weight=0.0)
+    tracking, tracking_reference = plan_reference(tmp_path / "tracking", False, True, weight=0.0)
     assert np.allclose(legacy_reference, tracking_reference), "The global route must stay the same"
     legacy_error = distances_to_polyline(legacy, legacy_reference)
     tracking_error = distances_to_polyline(tracking, tracking_reference)

@@ -174,6 +174,8 @@ namespace scan_planner
 
     bspline_optimizer_rebound_.reset(new BsplineOptimizer);
     bspline_optimizer_rebound_->setParam(node_);
+    RCLCPP_INFO(node_->get_logger(), "Mode3 optimization.lambda_reference_path=%.4g",
+                node_->get_parameter("optimization.lambda_reference_path").as_double());
     bspline_optimizer_rebound_->setEnvironment(grid_map_);
     bspline_optimizer_rebound_->a_star_.reset(new AStar);
     bspline_optimizer_rebound_->a_star_->initGridMap(grid_map_, Eigen::Vector3i(100, 100, 100));
@@ -185,7 +187,7 @@ namespace scan_planner
 
   void SCANPlannerManager::setLocalReferencePath(const std::vector<Eigen::Vector3d> &path)
   {
-    local_reference_path_ = reference_path_tracking_ ? path : std::vector<Eigen::Vector3d>{};
+    local_reference_path_ = path;
   }
 
   // SECTION rebond replanning
@@ -222,9 +224,9 @@ namespace scan_planner
     /*** STEP 1: INIT ***/
     double ts = initialKnotInterval();
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
-    // 是否开启全局贴合
+    // The seed and the XY reference cost are independent.
     const bool use_reference = reference_path_tracking_ && local_reference_path_.size() >= 2;
-    bspline_optimizer_rebound_->setReferencePath(use_reference ? local_reference_path_ : std::vector<Eigen::Vector3d>{});
+    bspline_optimizer_rebound_->setReferencePath(local_reference_path_);
     bool flag_regenerate = false;
     do
     {

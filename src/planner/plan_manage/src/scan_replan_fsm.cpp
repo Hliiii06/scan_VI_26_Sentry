@@ -1326,27 +1326,14 @@ namespace scan_planner
           previewReference(path, body_height_, odom_pos_, planning_horizon_, preview) &&
           is_free(preview.position))
       {
+        planner_manager_->setLocalReferencePath(preview.segment);
         local_target_pt_ = preview.position;
         local_target_vel_.setZero();
         if (preview.remaining >= braking_distance)
         {
-          // At rest the velocity has no reliable incoming direction. If the
-          // horizon already spans a turn of at least 30 degrees, start along
-          // the entry leg until a subsequent update can use a moving handoff.
-          const double entry_distance = 2.0 * planner_manager_->pp_.ctrl_pt_dist;
-          PathPreview entry;
-          if (start_vel_.head<2>().norm() < finish_speed_ && entry_distance < planning_horizon_ &&
-              previewReference(path, body_height_, odom_pos_, entry_distance, entry) &&
-              entry.tangent.head<2>().normalized().dot(preview.tangent.head<2>().normalized()) <=
-                  std::cos(M_PI / 6.0) && is_free(entry.position))
-          {
-            local_target_pt_ = entry.position;
-            return;
-          }
           local_target_vel_ = preview.tangent * max_vel;
-          const double interval = planner_manager_->initialKnotInterval();
-          shapeTurn((local_target_pt_ - start_pt_).head<2>(), start_vel_.head<2>(),
-                    max_vel, max_acc, interval, local_target_vel_, start_acc_);
+          limitLateralExitSpeed((local_target_pt_ - start_pt_).head<2>(), start_vel_.head<2>(),
+                                max_vel, max_acc, local_target_vel_);
         }
         return;
       }

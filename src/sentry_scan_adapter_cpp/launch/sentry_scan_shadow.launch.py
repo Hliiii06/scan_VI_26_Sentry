@@ -248,7 +248,7 @@ def generate_launch_description():
         DeclareLaunchArgument("reference_path_file", default_value="",
                               description="navi_mode=3 可选参考路线 YAML（地面 z）；留空仅接收外部 Path"),
         DeclareLaunchArgument("reference_path_tracking", default_value="",
-                              description="留空跟随 YAML，true 启用 Mode3 参考段初始化与贴合代价，false 使用多项式初始化"),
+                              description="留空跟随 YAML，true 沿参考段初始化，false 使用多项式初始化。贴合权重由 YAML 独立设置"),
         DeclareLaunchArgument("planning_frame", default_value="odom"),
         DeclareLaunchArgument("task_frame", default_value="map"),
         DeclareLaunchArgument("body_frame", default_value="base_footprint"),

@@ -27,7 +27,7 @@ def test_yaml_and_explicit_launch_override(tmp_path, monkeypatch, yaml_value, la
     planner["/sentry_sim/scan_planner_node"]["ros__parameters"][
         "manager.reference_path_tracking"] = yaml_value
     parameters = planner["/sentry_sim/scan_planner_node"]["ros__parameters"]
-    parameters.update({"manager.max_vel": 0.8, "manager.max_acc": 0.4,
+    parameters.update({"optimization.lambda_reference_path": 0.07, "manager.max_vel": 0.8, "manager.max_acc": 0.4,
                        "fsm.finish_dist": 0.12, "fsm.finish_speed": 0.07})
     (config_dir / "sentry_planner.yaml").write_text(yaml.safe_dump(planner))
     (config_dir / "sentry_controllers.yaml").write_text(
@@ -53,6 +53,7 @@ def test_yaml_and_explicit_launch_override(tmp_path, monkeypatch, yaml_value, la
     expected = yaml_value if launch_value is None else launch_value == "true"
     assert type(effective) is bool
     assert effective is expected
+    assert node["parameters"][0]["optimization.lambda_reference_path"] == 0.07
 
     controller = next(action for action in actions
                       if isinstance(action, dict) and action.get("executable") == "closed_loop_controller")

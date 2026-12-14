@@ -251,24 +251,24 @@ ros2 bag record -o slope_debug /sentry_scan/task/path_in /sentry_scan/body_pose 
   /sentry_scan/grid_map/occupancy_inflate /sentry_scan/task/recovery_status /cmd_vel /rosout
 ```
 
-实车配置 `sentry_planner.yaml` 默认关闭 `manager.reference_path_tracking`。
-同一任务每次刷新都根据最新局部目标生成多项式初值。旧轨迹仍有效且跟踪误差在限值内时，
+Mode 3 同一任务每次刷新都从衔接状态重新生成初值。旧轨迹仍有效且跟踪误差在限值内时，
 衔接点的位置、速度、加速度取自旧轨迹当前时刻。超限或过期时使用实测位置和速度，初始加速度置零。
 新初值不拼接旧轨迹的未来段，碰撞重规划也遵循这一规则。
 
-开启贴合时，Mode 3 沿当前青色全局参考段采样初始化，并在初次优化中加入参考贴合
-软约束；时间细化阶段保持已经避障成功的局部形状，避免重新拉回障碍物中。
-这样减少无障碍时红黄局部轨迹切弯、绕大弧的问题。参考段保持原有
-顺序和 Z 高度形状；主要优化仍调整 XY，碰撞检查与运动约束继续生效，遇障允许偏离。
-实车 `sentry_scan_shadow.launch.py` 的 `reference_path_tracking` 默认留空，跟随 YAML 中的
-`manager.reference_path_tracking`。显式传 `reference_path_tracking:=true/false` 时才覆盖 YAML；
-false 同时关闭参考段初始化与贴合代价。启动日志打印 YAML 路径、
-开关来源，以及 C++ 实际读取的开关值。修改配置后需重启 launch，重新编译不会改变正在运行的节点。
-可用 `ros2 param get /sentry_scan/scan_planner_node manager.reference_path_tracking` 检查参数，
-并以本次启动日志为准：当前开关在启动时缓存，不支持运行中通过 `ros2 param set` 切换。
-`optimization.lambda_reference_path` 是独立的贴合权重，越大越倾向于
-贴合参考，0 仅关闭该代价（仍沿参考初始化）。时间分配统一拉伸节点间隔，不再使用旧的二次拟合代价 `lambda_fitness`。
-这些参数在启动时读取，修改后需重启节点；贴合是软约束，不保证逐个精确经过航点。
+| 参数 | 实车默认值 | 作用 |
+|---|---|---|
+| `manager.reference_path_tracking` | `false` | false 使用多项式初值，true 沿全局参考段采样初始化 |
+| `optimization.lambda_reference_path` | `0.1` | 两种初值均可使用的 XY 贴合权重，设为 0.0 关闭该代价 |
+
+使用多项式初值时，正常前视取自原始三维折线。贴合代价使用实车投影点到局部目标之间的
+有序折线，保留中间转角。若目标因占据而调整，改用调整后的全局参考段。沿参考初始化时
+仍使用插值后的全局参考段及相应的高度处理。贴合代价按弧长采样，比较样条节点与对应参考点的
+XY 位置，允许绕障时偏离。碰撞检查和运动约束继续生效。时间分配统一拉伸节点间隔。
+
+实车 `sentry_scan_shadow.launch.py` 的 `reference_path_tracking` 默认留空，跟随 YAML。
+显式设置 `reference_path_tracking:=true/false` 只覆盖初始化选项，贴合权重仍从 YAML 读取。
+旧配置若同时设有 `false` 和非零权重，升级后该权重会生效。要完全关闭参考初始化与贴合代价，
+请同时设置 `false` 和 `0.0`。两项参数均在启动时缓存，修改后重启节点，并核对启动日志。
 
 局部初始化在旧轨迹过期时回退到多项式，拒绝非有限或退化采样，并限制采样尝试次数及
 初始点数（最多 512），避免空轨迹尾部越界、无限重采样或后续稠密矩阵分配失控。

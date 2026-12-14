@@ -78,35 +78,34 @@ TEST(ReferencePathUtils, PreviewFollowsSparseCornerAndKeepsSlopeHeight)
   EXPECT_TRUE(target.position.isApprox(Eigen::Vector3d(0, 0.4, 0.45)));
   EXPECT_TRUE(target.tangent.isApprox(Eigen::Vector3d(0, 0.8, 0.6)));
   EXPECT_NEAR(target.remaining, 4.5, 1e-9);
+  ASSERT_EQ(target.segment.size(), 3u);
+  EXPECT_TRUE(target.segment[0].isApprox(Eigen::Vector3d(1, 0, 0.15)));
+  EXPECT_TRUE(target.segment[1].isApprox(Eigen::Vector3d(0, 0, 0.15)));
+  EXPECT_TRUE(target.segment.back().isApprox(target.position));
   ASSERT_TRUE(scan_planner::previewReference(path, 0.15, {-0.1, 3.6, 2.85}, 1.5, target));
   EXPECT_TRUE(target.position.isApprox(Eigen::Vector3d(0, 4, 3.15)));
   EXPECT_TRUE(target.tangent.isZero());
   EXPECT_EQ(target.remaining, 0.0);
+  ASSERT_EQ(target.segment.size(), 2u);
+  EXPECT_TRUE(target.segment.front().isApprox(Eigen::Vector3d(0, 3.6, 2.85)));
+  EXPECT_TRUE(target.segment.back().isApprox(target.position));
+  EXPECT_FALSE(scan_planner::previewReference(nav_msgs::msg::Path{}, 0.15, {0, 0, 0}, 1.5, target));
+  EXPECT_TRUE(target.segment.empty());
 }
 
-TEST(ReferencePathUtils, TurnLimitsLateralExitSpeedAndBrakesAcrossOutgoingLine)
+TEST(ReferencePathUtils, TurnLimitsLateralExitSpeed)
 {
   for (double sign : {-1.0, 1.0})
   {
-    Eigen::Vector3d exit(0, sign * 0.5, 0.05), acc = Eigen::Vector3d::Zero();
-    scan_planner::shapeTurn({-1.2, sign * 0.2}, {-0.4, 0}, 0.5, 0.5, 0.48, exit, acc);
+    Eigen::Vector3d exit(0, sign * 0.5, 0.05);
+    scan_planner::limitLateralExitSpeed({-1.2, sign * 0.2}, {-0.4, 0}, 0.5, 0.5, exit);
     EXPECT_GT(sign * exit.y(), 0.0);
     EXPECT_LT(sign * exit.y(), 0.15);
-    EXPECT_GT(acc.x(), 0.0);
-    EXPECT_LE(acc.head<2>().norm(), 0.5);
     EXPECT_DOUBLE_EQ(exit.z(), 0.05);
   }
-  Eigen::Vector3d exit(0.5, 0, 0), acc(0.2, 0, 0);
-  scan_planner::shapeTurn({1.5, 0}, {0.4, 0}, 0.5, 0.5, 0.48, exit, acc);
+  Eigen::Vector3d exit(0.5, 0, 0);
+  scan_planner::limitLateralExitSpeed({1.5, 0}, {0.4, 0}, 0.5, 0.5, exit);
   EXPECT_TRUE(exit.isApprox(Eigen::Vector3d(0.5, 0, 0)));
-  EXPECT_TRUE(acc.isApprox(Eigen::Vector3d(0.2, 0, 0)));
-
-  // A residual lateral speed near the axis must not induce a large reversal.
-  exit << 0, 0.5, 0;
-  acc.setZero();
-  scan_planner::shapeTurn({-0.00001, 1.5}, {-0.01, 0.35}, 0.5, 0.5, 0.48, exit, acc);
-  EXPECT_GT(acc.x(), 0.0);
-  EXPECT_LE(acc.x() * 0.48, 0.010001);
 }
 
 }  // namespace

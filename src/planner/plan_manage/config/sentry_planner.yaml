@@ -86,14 +86,14 @@
     manager.max_jerk: 4.0
     manager.control_points_distance: 0.2
     manager.planning_horizon: 3.5
-    # Mode 3 实车每 0.5 s 刷新完整路径。关闭贴合时从衔接状态重新生成多项式初值。
+    # Mode 3 实车每 0.5 s 刷新完整路径。false 使用多项式初值，true 沿参考段初始化。
     manager.reference_path_tracking: false
 
     optimization.lambda_smooth: 1.0
     optimization.lambda_collision: 1.0
     optimization.lambda_feasibility: 0.1
     optimization.lambda_fitness: 1.0
-    # 对青色参考的独立软约束：越大越贴合；绕障仍由膨胀地图及碰撞复查约束。
-    optimization.lambda_reference_path: 1.0
+    # 独立的 XY 贴合代价，0.0 关闭。两种初始化均可使用，遇障允许偏离。
+    optimization.lambda_reference_path: 0.1
     optimization.dist0: 0.2
     optimization.order: 3
