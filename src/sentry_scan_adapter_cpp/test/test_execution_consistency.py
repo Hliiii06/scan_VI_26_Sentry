@@ -14,8 +14,8 @@ from test_mode3_reference_tracking import sample_bspline
 from test_super_lio_inputs import Driver
 
 
-@pytest.mark.parametrize("mode", [1, 2, 3])
-def test_execution_consistency(tmp_path, mode):
+@pytest.mark.parametrize("mode,rolling", [(1, False), (2, False), (3, False), (3, True)])
+def test_execution_consistency(tmp_path, mode, rolling):
     d = Driver(tmp_path)
     curves, statuses, commands, grants, updates = [], [], [], [], []
     try:
@@ -60,9 +60,42 @@ def test_execution_consistency(tmp_path, mode):
                 d.feed(position)
                 d.spin(0.04)
 
+        d.wait_for_planner_odom()
         d.wait(lambda: updates and commands, feed=d.feed)
         if mode == 3:
             d.wait(lambda: route.get_subscription_count(), feed=d.feed)
+            if rolling:
+                # The upstream destination stays fixed, but only the next 2 m of
+                # the route are sent. At cruising speed the tail moves > 0.15 m.
+                def update(start, end):
+                    path = NavPath(header=pose(start).header, poses=[pose(start), pose(end)])
+                    route.publish(ReferencePath(path=path))
+
+                update(0.0, 2.0)
+                d.wait(lambda: curves and commands[-1].linear.x > 0.12, feed=d.feed)
+                task = curves[-1].task_id
+                commands.clear()
+                grants.clear()
+                x = 0.0
+                for i in range(1, 7):
+                    for _ in range(10):
+                        x += 0.018
+                        d.feed(x, 0.36)
+                        d.spin(0.05)
+                    update(x, x + 2.0)
+                    d.wait(lambda: curves[-1].reference_version == i + 1,
+                           feed=lambda: d.feed(x, 0.36))
+                    assert curves[-1].task_id == task
+                    assert curves[-1].target.x == pytest.approx(x + 2.0)
+                assert not any(not g.active for g in grants)
+                assert commands and min(c.linear.x for c in commands) > 0.05
+                # A real reversal must still revoke the old execution grant.
+                update(x, x - 1.0)
+                d.wait(lambda: curves[-1].task_id > task and
+                       any(not g.active and g.task_id == task for g in grants),
+                       feed=lambda: d.feed(x))
+                d.wait(lambda: commands[-1].linear.x < -0.05, feed=lambda: d.feed(x))
+                return
             for i in range(8):
                 path = NavPath(header=pose(0.0).header, poses=[pose(0.8*k) for k in range(6)])
                 route.publish(ReferencePath(path=path))

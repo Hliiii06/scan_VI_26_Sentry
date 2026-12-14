@@ -478,10 +478,14 @@ namespace scan_planner
       RCLCPP_ERROR(node_->get_logger(), "Unable to build NORMAL reference; retaining existing task");
       return;
     }
-    // NORMAL refreshes with the same endpoint stay in one task. A materially
-    // changed destination must not inherit the previous execution grant.
-    if (task_active_ && (waypoints.back() - mission_goal_ground_).head<2>().norm() > finish_dist_)
+    // A rolling NORMAL path extends the same task. Revoking here would publish
+    // zero and reset the controller's acceleration ramp on every 2 Hz update.
+    const double tail_shift = (waypoints.back() - mission_goal_ground_).head<2>().norm();
+    if (task_active_ && tail_shift > finish_dist_ &&
+        !extendsReferenceXY(waypoints, mission_goal_ground_, odom_pos_, handoff_distance_))
     {
+      RCLCPP_INFO(node_->get_logger(), "NORMAL replaces route: tail shift %.3f m, task_id=%u",
+                  tail_shift, task_counter_);
       retireTrajectory();
       changeFSMExecState(GEN_NEW_TRAJ, "REFERENCE_REPLACE");
     }

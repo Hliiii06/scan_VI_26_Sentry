@@ -30,7 +30,7 @@ ros2 interface show scan_planner_msgs/msg/ExecutionStatus
 |---|---:|---|
 | fsm.finish_dist | 0.15 m | 最终目标 XY 误差须小于此值 |
 | fsm.finish_speed | 0.10 m/s | 实测 XY 合速度须小于此值 |
-| fsm.handoff_distance | 0.15 m | Mode 3 新旧轨迹衔接允许的位置误差 |
+| fsm.handoff_distance | 0.15 m | Mode 3 轨迹衔接允许的位置误差，也用于判断旧末点与新路径的 XY 距离 |
 | fsm.handoff_velocity | 0.25 m/s | Mode 3 新旧轨迹衔接允许的速度矢量误差 |
 | manager.max_vel | 0.50 m/s | 实车启动时与 max_vx、max_vy 取最小值，规划和控制共用 |
 | manager.max_acc | 0.50 m/s² | 样条合加速度和正常跟踪的世界系速度变化率上限 |
@@ -56,6 +56,16 @@ ros2 interface show scan_planner_msgs/msg/ExecutionStatus
 目标提交时若车辆已在容差内并停稳，FSM 可以直接完成，不发布样条。
 执行状态描述局部段，全局任务完成仍由上游判断。
 
+### Mode 3 滚动路径
+
+全局端只发送前方一段路径时，车速为 0.36 m/s、更新频率为 2 Hz，路径末点每次约前移
+0.18 m，超过默认到点容差。此时 FSM 检查旧末点能否投影到新路径的线段上，且横向误差
+在 `fsm.handoff_distance` 内。若新路径沿该段继续延伸，末点也没有朝车身折返，
+则保留执行授权，仍按新路径重规划。否则会记录 `NORMAL replaces route` 并撤销旧授权。
+
+`ReferencePath` 没有全局任务编号，几何判断无法区分沿同一路线延伸的新任务。
+若切换任务必须先停车，请先停发旧路径并 reset，再发布新路径。
+
 ## 验收顺序
 
 建议记录下列话题并对齐时间戳。使用自定义输出话题时请替换最后的 `/cmd_vel`。
@@ -74,6 +84,7 @@ ros2 bag record /sentry_scan/body_pose /sentry_scan/task/path_in \
 | Mode 1 换目标 | 旧任务撤权。新任务局部规划失败期间不继续执行旧段 |
 | Mode 2 逐点执行 | 时间耗尽不会跳过未到达的航点。中间航点沿用 waypoint_reached_distance |
 | Mode 3 持续 2 Hz | 保持路线更新。旧段过期或任一衔接误差超限时，新段起点回到实测位置 |
+| Mode 3 滚动末点 | 直线巡航时末点每次前移约 0.18 m，reference_version 递增、task_id 不变，/cmd_vel 不随路径刷新周期性归零。反向换目标时撤销旧授权 |
 | Mode 3 末端 | 到达且停稳后撤权。停止上游路线发布后，无旧轨迹纠偏 |
 | 斜向及变向 | 合速度不超过配置值，关注起步、换段、减速和耗时变化 |
 | 取消与恢复 | reset 后旧轨迹不能复活。锁存期间 NORMAL 和错误编号的恢复候选不能放行 |

@@ -30,6 +30,20 @@ TEST(ReferencePathUtils, RejectsEmptyAndSinglePointPaths)
   EXPECT_TRUE(waypoints.empty());
 }
 
+TEST(ReferencePathUtils, RecognizesRollingTailsWithoutTreatingReversalsAsExtensions)
+{
+  const Eigen::Vector3d body(0.18, 0, 0.16), old_end(2, 0, 0);
+  using scan_planner::extendsReferenceXY;
+  EXPECT_TRUE(extendsReferenceXY({body, {2.18, 0, 0.16}}, old_end, body, 0.15));
+  EXPECT_TRUE(extendsReferenceXY({body, {1.8, 0.04, 0.16}, {2.2, 0.04, 0.16}},
+                                 old_end, body, 0.15));
+  EXPECT_TRUE(extendsReferenceXY({body, old_end, {2, 0.2, 0.16}}, old_end, body, 0.15));
+  EXPECT_FALSE(extendsReferenceXY({body, {-1, 0, 0.16}}, old_end, body, 0.15));
+  EXPECT_FALSE(extendsReferenceXY({body, {1.7, 0, 0.16}}, old_end, body, 0.15));
+  EXPECT_FALSE(extendsReferenceXY({body, {2.2, 0.8, 0.16}}, old_end, body, 0.15));
+  EXPECT_FALSE(extendsReferenceXY({body, old_end, {1, 0, 0}}, old_end, body, 0.15));
+}
+
 TEST(ReferencePathUtils, DownsamplesInThreeDimensionsAndPreservesFinalPoint)
 {
   nav_msgs::msg::Path path;

@@ -18,6 +18,7 @@ from scan_planner_msgs.msg import Bspline, ReferencePath
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
 from std_msgs.msg import Header
+from visualization_msgs.msg import Marker
 import yaml
 
 
@@ -87,6 +88,16 @@ class Driver:
                 self.last_feed = time.monotonic()
             self.spin(0.02)
         assert predicate(), "Timed out waiting for ROS messages"
+
+    def wait_for_planner_odom(self):
+        # Only the FSM's odometry callback emits this marker. A healthy adapter
+        # or a map update alone can precede the FSM's first body pose.
+        markers = []
+        sub = self.node.create_subscription(Marker, "self_inflation", markers.append, 1)
+        try:
+            self.wait(lambda: bool(markers), feed=self.feed)
+        finally:
+            self.node.destroy_subscription(sub)
 
     def odom(self, child="base_link", stamp=None):
         msg = Odometry()
@@ -211,6 +222,7 @@ def test_super_lio_mode3_produces_control_commands(driver, stall_planner):
     driver.node.create_subscription(Bspline, "planning/bspline", trajectories.append, 10)
     driver.node.create_subscription(Twist, "cmd_vel", commands.append, 20)
     path_pub = driver.node.create_publisher(ReferencePath, "task/path_in", 1)
+    driver.wait_for_planner_odom()
     driver.wait(lambda: path_pub.get_subscription_count() and driver.health and
                 driver.health[-1].status[0].level == DiagnosticStatus.OK, feed=driver.feed)
     path = NavPath()
