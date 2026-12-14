@@ -559,8 +559,8 @@ namespace scan_planner
       start_vel_ = odom_vel_;
       start_acc_.setZero();
       validating_recovery_ = true;
-      success = callReboundReplan(true, false);
-      if (!success) success = callReboundReplan(true, true);
+      success = callReboundReplan(false);
+      if (!success) success = callReboundReplan(true);
       validating_recovery_ = false;
     }
     const double validated_path_age = (node_->now() - recovery_path_stamp_).seconds();
@@ -975,7 +975,7 @@ namespace scan_planner
       else
         flag_random_poly_init = true;
 
-      bool success = callReboundReplan(true, flag_random_poly_init);
+      bool success = callReboundReplan(flag_random_poly_init);
       if (success)
       {
 
@@ -1112,7 +1112,7 @@ namespace scan_planner
     }
   }
 
-  bool SCANReplanFSM::planFromCurrentTraj(bool allow_reuse)
+  bool SCANReplanFSM::planFromCurrentTraj()
   {
     LocalTrajData *info = &planner_manager_->local_data_;
     rclcpp::Time time_now = node_->now();
@@ -1132,10 +1132,10 @@ namespace scan_planner
       start_acc_.setZero();
       if (continuous) start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
 
-      // Fresh initialization must also bypass reuse of the old spline tail.
-      if (continuous && allow_reuse && !planner_manager_->referencePathTracking() &&
-          callReboundReplan(false, false)) return true;
-      return callReboundReplan(true, false) || callReboundReplan(true, true);
+      // Carry only the instantaneous state across updates, never the old future path.
+      RCLCPP_DEBUG(node_->get_logger(), "Mode 3 fresh initialization, handoff=%s",
+                   continuous ? "trajectory" : "odometry");
+      return callReboundReplan(false) || callReboundReplan(true);
     }
 
     setStartStateFromOdomOrCurrentTraj();
@@ -1156,10 +1156,10 @@ namespace scan_planner
     if (!adjustGlobalTargetIfOccupied())
       return false;
 
-    bool success = callReboundReplan(true, false);
+    bool success = callReboundReplan(false);
     if (!success)
     {
-      success = callReboundReplan(true, true);
+      success = callReboundReplan(true);
       if (!success)
         return false;
     }
@@ -1223,7 +1223,7 @@ namespace scan_planner
       Eigen::Vector3d pos_next = info->position_traj_.evaluateDeBoorT(std::min(t + time_step, info->duration_));
       if (map->getInflateOccupancy(pos, estimateYawFromSegment(pos, pos_next)))
       {
-        if (planFromCurrentTraj(false)) // Do not seed from a known colliding trajectory.
+        if (planFromCurrentTraj())
         {
           changeFSMExecState(EXEC_TRAJ, "SAFETY");
           return;
@@ -1247,7 +1247,7 @@ namespace scan_planner
     }
   }
 
-  bool SCANReplanFSM::callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj)
+  bool SCANReplanFSM::callReboundReplan(bool flag_randomPolyTraj)
   {
     if (recovery_gate_.waiting() && !validating_recovery_) return false;
     // 获得向前进行局部B样条优化的一个局部目标点
@@ -1255,7 +1255,7 @@ namespace scan_planner
 
     const bool plan_success = planner_manager_->reboundReplan(
         start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_,
-        flag_use_poly_init, flag_randomPolyTraj);
+        /*flag_polyInit=*/true, flag_randomPolyTraj);
 
     cout << "final_plan_success=" << plan_success << endl;
 

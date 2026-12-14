@@ -142,8 +142,8 @@ namespace scan_planner
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr self_inflation_pub_;
 
     /* helper functions */
-    bool callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj); // front-end and back-end method
-    bool planFromCurrentTraj(bool allow_reuse = true);
+    bool callReboundReplan(bool flag_randomPolyTraj);
+    bool planFromCurrentTraj();
     void setStartStateFromOdomOrCurrentTraj();
 
     /* return value: std::pair< Times of the same state be continuously called, current continuously called state > */

@@ -86,7 +86,7 @@
     manager.max_jerk: 4.0
     manager.control_points_distance: 0.2
     manager.planning_horizon: 3.5
-    # Mode 3 实车每 0.5 s 刷新完整路径。关闭贴合时，同任务优先尝试复用旧轨迹前段。
+    # Mode 3 实车每 0.5 s 刷新完整路径。关闭贴合时从衔接状态重新生成多项式初值。
     manager.reference_path_tracking: false
 
     optimization.lambda_smooth: 1.0

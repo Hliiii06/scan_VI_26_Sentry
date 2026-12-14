@@ -67,9 +67,9 @@ ros2 interface show scan_planner_msgs/msg/ExecutionStatus
 同编号的改道只更新参考，换编号即使终点不变也会先撤销旧授权。
 到达或 reset 后，同编号的 NORMAL 不会重新授权。
 
-实车配置使用 `manager.reference_path_tracking=false`。误差在限值内且旧轨迹有效时，
-新轨迹沿用旧轨迹的瞬时位置和速度，并尝试用一小段旧轨迹初始化。调试日志
-`Reusing local trajectory prefix` 表示使用了该初值，最终轨迹仍需优化和校验。
+实车配置使用 `manager.reference_path_tracking=false`。每次刷新从衔接状态重新生成多项式初值。
+调试日志 `Mode 3 fresh initialization, handoff=trajectory` 表示继承旧轨迹当前的位置、
+速度和加速度，`handoff=odometry` 表示从实测位置、速度和零加速度起步。两者均不复用未来轨迹。
 若指令仍有周期性下降，核对同一时刻的 `tracking_error`、`velocity_error` 和实测速度，
 区分撤权停车与跟踪误差超限后从实测状态重新起步。
 

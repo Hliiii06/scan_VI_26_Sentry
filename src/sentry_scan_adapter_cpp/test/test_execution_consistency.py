@@ -102,7 +102,9 @@ def test_execution_consistency(tmp_path, mode, mission_updates):
                     assert curves[-1].task_id == task
                 assert not any(not g.active for g in grants)
                 assert min(samples) > 0.05
-                assert "Reusing local trajectory prefix" in (tmp_path / "scan_planner_node.log").read_text()
+                planner_log = (tmp_path / "scan_planner_node.log").read_text()
+                assert "Mode 3 fresh initialization, handoff=trajectory" in planner_log
+                assert "Reusing local trajectory prefix" not in planner_log
 
                 # A revised route within this mission need not contain the old endpoint.
                 update(x, 2.5)
