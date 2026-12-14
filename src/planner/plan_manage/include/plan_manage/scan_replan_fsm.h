@@ -90,6 +90,7 @@ namespace scan_planner
     int max_replan_fail_count_{1000};
     RecoveryGate recovery_gate_;
     bool recovery_candidate_ready_{false}, validating_recovery_{false};
+    scan_planner_msgs::msg::ReferencePath::ConstSharedPtr reference_path_;
     std::vector<Eigen::Vector3d> recovery_waypoints_;
     Eigen::Vector3d mission_goal_ground_{Eigen::Vector3d::Zero()};
     rclcpp::Time recovery_path_stamp_{0, 0, RCL_ROS_TIME};

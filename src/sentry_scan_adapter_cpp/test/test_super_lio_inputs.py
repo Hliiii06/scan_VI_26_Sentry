@@ -107,14 +107,17 @@ class Driver:
         msg.pose.pose.orientation.w = 1.0
         return msg
 
-    def feed(self, position=0.0, speed=0.0):
+    def feed(self, position=0.0, speed=0.0, *, y=0.0, vy=0.0, ground=0.0):
         imu = self.odom()
         imu.pose.pose.position.x = position - 0.2
+        imu.pose.pose.position.y = y
         imu.twist.twist.linear.x = speed
-        imu.pose.pose.position.z = 0.075
+        imu.twist.twist.linear.y = vy
+        imu.pose.pose.position.z = ground + 0.075
         robot = self.odom("base_footprint", imu.header.stamp)
         robot.pose.pose.position.x = position
-        robot.pose.pose.position.z = 0.075
+        robot.pose.pose.position.y = y
+        robot.pose.pose.position.z = ground + 0.075
         self.velocity.publish(imu)
         self.robot.publish(robot)
         self.sensor.publish(imu)

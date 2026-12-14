@@ -220,7 +220,7 @@ namespace scan_planner
     double t_init = 0.0, t_opt = 0.0, t_refine = 0.0;
 
     /*** STEP 1: INIT ***/
-    double ts = pp_.ctrl_pt_dist / pp_.max_vel_ * 1.2;
+    double ts = initialKnotInterval();
     vector<Eigen::Vector3d> point_set, start_end_derivatives;
     // 是否开启全局贴合
     const bool use_reference = reference_path_tracking_ && local_reference_path_.size() >= 2;

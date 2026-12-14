@@ -458,6 +458,7 @@ namespace scan_planner
     }
     if (msg->type == Reference::RECOVERY)
     {
+      reference_path_ = msg;  // Only the matching candidate can plan while locked.
       recovery_waypoints_ = std::move(waypoints);
       recovery_path_stamp_ = rclcpp::Time(path.header.stamp);
       recovery_candidate_ready_ = true;
@@ -471,6 +472,7 @@ namespace scan_planner
     if (msg->mission_id != mission_id_)
     {
       retireTrajectory();
+      reference_path_.reset();
       mission_id_ = msg->mission_id;
       mission_open_ = true;
       have_target_ = trigger_ = false;
@@ -498,6 +500,7 @@ namespace scan_planner
       return;
     }
     ++reference_version_;
+    reference_path_ = msg;
     mission_goal_ground_ = waypoints.back();
     mission_goal_ground_.z() -= body_height_;
     trigger_ = true;
@@ -665,6 +668,7 @@ namespace scan_planner
   {
     retireTrajectory();
     mission_open_ = false;
+    reference_path_.reset();
     have_target_ = trigger_ = false;
     replan_fail_count_ = 0;
     active_waypoints_.clear();
@@ -701,6 +705,7 @@ namespace scan_planner
       publishRecoveryStatus(scan_planner_msgs::msg::RecoveryStatus::CANCELLED, "Task reset");
     recovery_gate_.cancel();
     mission_open_ = false;
+    reference_path_.reset();
     recovery_candidate_ready_ = false;
     recovery_waypoints_.clear();
     normal_paths_after_ = node_->now();
@@ -1305,6 +1310,48 @@ namespace scan_planner
   {
     const double max_vel = planner_manager_->pp_.max_vel_;
     const double max_acc = planner_manager_->pp_.max_acc_;
+    const double braking_distance = max_vel * max_vel / (2.0 * max_acc);
+    if (navi_mode_ == NAVI_MODE::REFERENCE_PATH && reference_path_ &&
+        !planner_manager_->referencePathTracking())
+    {
+      // Keep the existing occupied-goal truncation and occupied-target search.
+      const auto &path = reference_path_->path;
+      const auto &end = path.poses.back().pose.position;
+      const auto is_free = [&](const Eigen::Vector3d &pt) {
+        return planner_manager_->grid_map_->getInflateOccupancy(
+            pt, estimateYawFromSegment(odom_pos_, pt)) == 0;
+      };
+      PathPreview preview;
+      if ((end_pt_ - Eigen::Vector3d(end.x, end.y, end.z + body_height_)).norm() < 1e-6 &&
+          previewReference(path, body_height_, odom_pos_, planning_horizon_, preview) &&
+          is_free(preview.position))
+      {
+        local_target_pt_ = preview.position;
+        local_target_vel_.setZero();
+        if (preview.remaining >= braking_distance)
+        {
+          // At rest the velocity has no reliable incoming direction. If the
+          // horizon already spans a turn of at least 30 degrees, start along
+          // the entry leg until a subsequent update can use a moving handoff.
+          const double entry_distance = 2.0 * planner_manager_->pp_.ctrl_pt_dist;
+          PathPreview entry;
+          if (start_vel_.head<2>().norm() < finish_speed_ && entry_distance < planning_horizon_ &&
+              previewReference(path, body_height_, odom_pos_, entry_distance, entry) &&
+              entry.tangent.head<2>().normalized().dot(preview.tangent.head<2>().normalized()) <=
+                  std::cos(M_PI / 6.0) && is_free(entry.position))
+          {
+            local_target_pt_ = entry.position;
+            return;
+          }
+          local_target_vel_ = preview.tangent * max_vel;
+          const double interval = planner_manager_->initialKnotInterval();
+          shapeTurn((local_target_pt_ - start_pt_).head<2>(), start_vel_.head<2>(),
+                    max_vel, max_acc, interval, local_target_vel_, start_acc_);
+        }
+        return;
+      }
+    }
+
     // 全局轨迹的有效执行总时长
     const double duration = planner_manager_->global_data_.global_duration_;
     // 计算一次时间步长，目前配置的 planning_horizon_ = 3.5，mxa_vel = 1.0 所以采用的是0.175
@@ -1421,7 +1468,6 @@ namespace scan_planner
     planner_manager_->setLocalReferencePath(local_reference);
 
     // 判断是否需要刹车
-    const double braking_distance = max_acc > 1e-6 ? (max_vel * max_vel) / (2.0 * max_acc) : std::numeric_limits<double>::infinity();
     if ((end_pt_ - local_target_pt_).norm() < braking_distance)
     {
       // local_target_vel_ = (end_pt_ - init_pt_).normalized() * planner_manager_->pp_.max_vel_ * (( end_pt_ - local_target_pt_ ).norm() / ((planner_manager_->pp_.max_vel_*planner_manager_->pp_.max_vel_)/(2*planner_manager_->pp_.max_acc_)));

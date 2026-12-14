@@ -37,6 +37,7 @@ namespace scan_planner
 
     void initPlanModules(rclcpp::Node *node, PlanningVisualization::Ptr vis = nullptr);
     // Mode3's current global-reference segment, already expressed in the planning frame.
+    double initialKnotInterval() const { return 1.2 * pp_.ctrl_pt_dist / pp_.max_vel_; }
     bool referencePathTracking() const { return reference_path_tracking_; }
     void setLocalReferencePath(const std::vector<Eigen::Vector3d> &path);
 
