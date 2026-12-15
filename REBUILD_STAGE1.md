@@ -36,7 +36,7 @@ ros2 interface show scan_planner_msgs/msg/ExecutionStatus
 | fsm.finish_dist | 0.15 m | 最终目标 XY 误差须小于此值 |
 | fsm.finish_speed | 0.10 m/s | 实测 XY 合速度须小于此值 |
 | fsm.handoff_distance | 0.15 m | Mode 3 轨迹衔接允许的位置误差 |
-| fsm.handoff_velocity | 0.25 m/s | Mode 3 新旧轨迹衔接允许的速度矢量误差 |
+| fsm.handoff_velocity | 0.25 m/s | Mode 3 初始化速度与实测速度允许的最大 XY 矢量差 |
 | manager.max_vel | 0.50 m/s | 实车启动时与 max_vx、max_vy 取最小值，规划和控制共用 |
 | manager.max_acc | 0.50 m/s² | 样条合加速度和正常跟踪的世界系速度变化率上限 |
 | manager.max_jerk | 4.0 m/s³ | 单条样条的 XY 加加速度上限 |
@@ -68,10 +68,17 @@ ros2 interface show scan_planner_msgs/msg/ExecutionStatus
 到达或 reset 后，同编号的 NORMAL 不会重新授权。
 
 实车配置使用 `manager.reference_path_tracking=false`。每次刷新从衔接状态重新生成多项式初值。
-调试日志 `Mode 3 fresh initialization, handoff=trajectory` 表示继承旧轨迹当前的位置、
-速度和加速度，`handoff=odometry` 表示从实测位置、速度和零加速度起步。两者均不复用未来轨迹。
-若指令仍有周期性下降，核对同一时刻的 `tracking_error`、`velocity_error` 和实测速度，
-区分撤权停车与跟踪误差超限后从实测状态重新起步。
+调试日志中的 `dp` 和 `dv` 为旧样条与里程计的平面位置和速度误差。每次刷新仍触发规划，不复用旧样条未来段。
+
+| handoff | 初始化方式 |
+|---|---|
+| trajectory | 两项误差均在阈值内，延续旧样条当前的位置、速度和加速度 |
+| reanchored | 仅位置超限，起点回到实测位置，保留旧样条的速度和加速度 |
+| limited | 速度超限，起点回到实测位置。令 w = fsm.handoff_velocity / dv，初速为实测速度加 w 倍的新旧速度差（旧样条速度减实测速度），初始加速度为旧样条加速度的 w 倍 |
+| odometry | 旧段已过期或未在跟踪，使用实测位置、速度和零加速度 |
+
+这些是优化前的初值。样条拟合和时间缩放仍可能改变发布的起始导数。验收时对照
+`planning/bspline`、`body_pose` 和 `/cmd_vel`，检查入弯方向的制动是否被刷新打断。
 
 ### Mode 3 转角和坡口
 
@@ -89,7 +96,7 @@ ros2 interface show scan_planner_msgs/msg/ExecutionStatus
 B+C 仓库默认 `manager.max_acc=0.5`。与 A 比较时保持两组加速度上限相同。
 在 `sentry_planner.yaml` 中调整 `optimization.lambda_reference_path`，可分别对照
 0.05、0.1、0.3。每次只改一项，重启后核对规划器日志。记录过轴时的实际速度和指令速度，
-并检查是否恰好发生 `handoff=odometry`。里程计反馈滞后时，单独贴合参考段仍可能过轴。
+并检查是否恰好发生 `handoff=reanchored` 或 `handoff=limited`。里程计反馈滞后时，单独贴合参考段仍可能过轴。
 
 复测时固定起点、终点、2 Hz 刷新频率和速度参数。比较各版本的实测轨迹时，
 以初始全局路线为基准，避免每次改道把已经发生的偏移算作零误差。

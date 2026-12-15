@@ -7,6 +7,34 @@
 namespace
 {
 
+TEST(ReferenceHandoff, ReanchoringPreservesBrakingAcrossPositionThreshold)
+{
+  const scan_planner::HandoffState ref{{0, 0, 0}, {-0.18, 0.35, 0}, {0.4, 0.1, 0}};
+  const Eigen::Vector3d odom_vel(-0.325, 0.35, 0);
+  for (double x : {0.149, 0.15, 0.151, 0.18})
+  {
+    const Eigen::Vector3d odom_pos(x, 0, 0);
+    const auto start = scan_planner::referenceHandoff(ref, odom_pos, odom_vel, 0.15, 0.25);
+    EXPECT_TRUE(start.position.isApprox(x > 0.15 ? odom_pos : ref.position));
+    EXPECT_TRUE(start.velocity.isApprox(ref.velocity));
+    EXPECT_TRUE(start.acceleration.isApprox(ref.acceleration));
+  }
+}
+
+TEST(ReferenceHandoff, VelocityLimitIsContinuousAndUsesPlanarNorm)
+{
+  const Eigen::Vector3d odom_pos(0.05, 0, 0), odom_vel(-0.4, 0, 0);
+  const Eigen::Vector3d direction(0.6, 0.8, 0);
+  for (double error : {0.0, 0.249999, 0.25, 0.250001, 0.5})
+  {
+    const scan_planner::HandoffState ref{{0, 0, 0}, odom_vel + error * direction, {0.4, 0, 0}};
+    const auto start = scan_planner::referenceHandoff(ref, odom_pos, odom_vel, 0.15, 0.25);
+    EXPECT_TRUE(start.velocity.isApprox(odom_vel + std::min(0.25, error) * direction));
+    EXPECT_NEAR(start.acceleration.x(), error <= 0.25 ? 0.4 : 0.4 * 0.25 / error, 1e-10);
+    EXPECT_TRUE(start.position.isApprox(error > 0.25 ? odom_pos : ref.position));
+  }
+}
+
 geometry_msgs::msg::PoseStamped pose(double x, double y, double z)
 {
   geometry_msgs::msg::PoseStamped result;

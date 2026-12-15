@@ -1122,19 +1122,25 @@ namespace scan_planner
 
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
     {
-      const Eigen::Vector3d ref_pos = info->position_traj_.evaluateDeBoorT(t_cur);
-      const Eigen::Vector3d ref_vel = info->velocity_traj_.evaluateDeBoorT(t_cur);
-      const bool continuous = task_active_ && execution_state_ == Status::TRACKING && valid_time &&
-          (ref_pos - odom_pos_).head<2>().norm() <= handoff_distance_ &&
-          (ref_vel - odom_vel_).head<2>().norm() <= handoff_velocity_;
-      start_pt_ = continuous ? ref_pos : odom_pos_;
-      start_vel_ = continuous ? ref_vel : odom_vel_;
-      start_acc_.setZero();
-      if (continuous) start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
+      HandoffState start{odom_pos_, odom_vel_, Eigen::Vector3d::Zero()};
+      if (task_active_ && execution_state_ == Status::TRACKING && valid_time)
+      {
+        const HandoffState ref{info->position_traj_.evaluateDeBoorT(t_cur),
+                               info->velocity_traj_.evaluateDeBoorT(t_cur),
+                               info->acceleration_traj_.evaluateDeBoorT(t_cur)};
+        start = referenceHandoff(ref, odom_pos_, odom_vel_, handoff_distance_, handoff_velocity_);
+        const double dp = (ref.position - odom_pos_).head<2>().norm();
+        const double dv = (ref.velocity - odom_vel_).head<2>().norm();
+        RCLCPP_DEBUG(node_->get_logger(), "Mode 3 fresh initialization, handoff=%s dp=%.3f dv=%.3f",
+                     dv > handoff_velocity_ ? "limited" : dp > handoff_distance_ ? "reanchored" : "trajectory",
+                     dp, dv);
+      }
+      else
+        RCLCPP_DEBUG(node_->get_logger(), "Mode 3 fresh initialization, handoff=odometry");
 
-      // Carry only the instantaneous state across updates, never the old future path.
-      RCLCPP_DEBUG(node_->get_logger(), "Mode 3 fresh initialization, handoff=%s",
-                   continuous ? "trajectory" : "odometry");
+      start_pt_ = start.position;
+      start_vel_ = start.velocity;
+      start_acc_ = start.acceleration;
       return callReboundReplan(false) || callReboundReplan(true);
     }
 

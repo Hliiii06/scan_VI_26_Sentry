@@ -13,6 +13,30 @@
 namespace scan_planner
 {
 
+struct HandoffState
+{
+  Eigen::Vector3d position, velocity, acceleration;
+};
+
+// Only called for a live, tracked spline. Re-anchoring position must not
+// restart braking. Limit the velocity discrepancy as a planar vector so
+// crossing the speed tolerance does not abruptly discard both derivatives.
+inline HandoffState referenceHandoff(const HandoffState &ref,
+                                     const Eigen::Vector3d &odom_pos,
+                                     const Eigen::Vector3d &odom_vel,
+                                     double max_distance, double max_velocity_error)
+{
+  const double dv = (ref.velocity - odom_vel).head<2>().norm();
+  if (dv > max_velocity_error)
+  {
+    const double weight = max_velocity_error / dv;
+    return {odom_pos, odom_vel + weight * (ref.velocity - odom_vel), weight * ref.acceleration};
+  }
+  if ((ref.position - odom_pos).head<2>().norm() > max_distance)
+    return {odom_pos, ref.velocity, ref.acceleration};
+  return ref;
+}
+
 struct PathPreview
 {
   Eigen::Vector3d position;
