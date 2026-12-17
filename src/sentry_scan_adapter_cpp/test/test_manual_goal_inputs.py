@@ -95,9 +95,9 @@ def test_manual_goal_inputs(tmp_path, with_ground):
             assert len(forwarded) == previous_forwarded
 
     try:
-        source_config = Path(get_package_share_directory("scan_planner")) / "config/planner.yaml"
+        source_config = Path(get_package_share_directory("scan_planner")) / "config/sentry_planner.yaml"
         config = tmp_path / "planner.yaml"
-        params = yaml.safe_load(source_config.read_text())["scan_planner_node"]
+        params = yaml.safe_load(source_config.read_text())["/sentry_scan/scan_planner_node"]
         config.write_text(yaml.safe_dump({"/**": params}))
         extra = ["--params-file", str(config), "-r", "move_base_simple/goal:=goal",
                  "-p", "grid_map.frame_id:=odom", "-p", "visualization_frame_id:=odom",

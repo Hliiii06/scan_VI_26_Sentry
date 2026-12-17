@@ -1,47 +1,23 @@
-# scan_VI_26_Sentry —— SCAN-Planner 实车适配精简版
+# SCAN-Planner 全向哨兵实车导航
 
-这是从迁移工作区 `adapt_VI_26_Sentry` 抽出的**可部署最小集合**：只保留 SCAN-Planner 核心、
-RM→SCAN 实车适配层、RViz 配置与启动入口。**不含**仿真包（Gazebo/mockamap/开环预览）、
-文档、实验脚本与历史结果。
+ROS 2 Humble 工作区。默认使用 Super-LIO 输入和外部全局规划器下发的 Mode 3 路线。
+闭环控制器直接发布 `/cmd_vel`。本仓库不启动定位、全局规划器或 UART。
 
-- 运行链实现语言：**全 C++**（SCAN 本体、输入/任务适配器、闭环跟踪器）
-- 构建系统：ROS 2 Humble + colcon（ament_cmake）
-- 当前默认对接 `~/VI_27_Navigation` 的 **Super-LIO**；跟踪器默认向 `/cmd_vel` 输出速度。
+## 1. 启动流程
 
----
+入口为 [sentry_scan.launch.py](src/sentry_scan_adapter_cpp/launch/sentry_scan.launch.py)。
+以下 4 个节点在 `/sentry_scan` 命名空间运行。表中相对话题名均相对于该命名空间。
 
-## 1. 架构与数据流
+| 节点 | 输入 | 输出 |
+|---|---|---|
+| `rm_input_adapter` | Super-LIO 位姿、速度、雷达位姿和点云 | `body_pose`、`sensor_pose`、`cloud`、健康状态和 `planning/reset` |
+| `task_adapter` | `task/goal_in`、`task/goal_3d_in`、`task/path_in` | 规划系中的 `goal`、`goal_3d`、`initial_path` |
+| `scan_planner_node` | 里程计、点云、当前模式的任务和控制器反馈 | `planning/bspline`、`planning/task_active`、`planning/heartbeat`、`task/recovery_status` |
+| `closed_loop_controller` | B 样条、授权、心跳和实测运动状态 | 机体系 `/cmd_vel` 和 `planning/execution_status` |
 
-```
-  实车 (RM)                              SCAN-Planner (本仓库)                      输出
-  ─────────                              ────────────────────                       ────
-  /lio/robo_odom/imu_fre ─┐
-  /lio/odom/imu_fre      ─┤
-  /lio/odom/lidar_fre    ─┼─> rm_input_adapter ─> body_pose / sensor_pose / cloud ─┐
-  /lio/cloud_world      ─┘        │                                             │
-                                  └─> health_ok / health / planning/reset        │
-  TF: map→odom（用于 map 任务）；射线原点使用点云同帧 LIO 位姿与雷达外参             │
-                                                                                 v
-  RViz 2D Goal Pose ─> task/goal_in ─> task_adapter ─> goal ──┐            scan_planner_node
-  参考路线     ─> task/path_in ─> task_adapter ─> initial_path ┤            （FSM 三模式）
-                                                              ├──> grid_map ──> A*/B样条优化
-                                                              │
-                                                              v
-                                                    closed_loop_controller
-                                                    （全向跟踪器）
-                                                              │ cmd_vel
-                                                              v
-                                                              │
-                                                              v
-                                        /cmd_vel（跟踪器直连）──> uart_node ──> 电控
-```
-
-**本副本是"直连实车"版本**：`closed_loop_controller` 直接发布 `/cmd_vel` → `uart_node` → 电控。
-已按用户要求**移除**影子门控（`shadow_guard`）、命令闸门（`cmd_gate`）与断流闸门（`input_pause_gate`）
-及其限幅/默认拒发/锁止逻辑。**没有任何软件层阻拦速度输出**，接管前请自行确认单一速度源与急停。
-
-保留的是 SCAN 原生机制（不属于我们加的安全层）：任务授权 `planning/task_active`、
-输入健康 `health_ok` 与 `planning/reset`（输入失效时撤销任务），它们不影响正常开车。
+默认同时启动 RViz。设置 `start_rviz:=false` 可关闭显示。仅在 Mode 3 指定
+`reference_path_file` 时才启动 C++ 示例路线发布器，使用该选项时应停用外部路径源。
+实车任务以消息的 `header.frame_id` 为准，map 系任务需提供 map 到 odom 的 TF。
 
 **rebuild 第一阶段** 新增 [实车验收清单](REBUILD_STAGE1.md)。
 内部 `Bspline` 增加授权编号、参考版本和段终点信息，规划器与跟踪器须一起编译、部署和重启。
@@ -55,57 +31,20 @@ Mode 2 只按实测位置推进中间航点。Mode 3 全局端仍负责判断任
 
 ---
 
-## 2. 目录与文件作用
+## 2. 文件与参数
 
-```
-src/planner/                    ← SCAN-Planner 核心（上游 SCAN-Planner-Ros2 的实现副本）
-├── scan_planner_msgs/          自定义消息
-│   └── msg/{Bspline,DataDisp,TaskAuthorization,ExecutionStatus,ReferencePath,RecoveryStatus}.msg
-│        Bspline：跟踪器接收的轨迹；DataDisp：可视化数据；TaskAuthorization：任务授权(task_id)
-├── plan_env/                   栅格地图与射线
-│   ├── src/grid_map.cpp        占据栅格：点云融合、无效云拒绝、严格传感器配对、
-│   │                           膨胀包络（圆柱半径/高度）、发布 grid_map/{occupancy,occupancy_inflate,
-│   │                           unknown,cloud_update}；cloud_update 是"地图真的在更新"的心跳
-│   └── src/raycast.cpp         射线投射（自由空间/障碍标记）
-├── path_searching/
-│   └── src/dyn_a_star.cpp      动力学 A*（前端搜索，考虑加速度/速度上限）
-├── bspline_opt/                后端轨迹优化
-│   ├── src/uniform_bspline.cpp        B 样条表示（位置/速度/加速度求值）
-│   ├── src/bspline_optimizer.cpp      代价函数与梯度优化（平滑/避障/可行性）
-│   └── src/gradient_descent_optimizer.cpp  优化器实现
-├── traj_utils/
-│   ├── src/planning_visualization.cpp 可视化发布（optimal_list/goal_point/global_list 等 Marker）
-│   └── src/polynomial_traj.cpp        多项式轨迹工具
-└── plan_manage/                状态机与执行
-    ├── src/scan_replan_fsm.cpp        三模式状态机：
-    │                                  Mode 1 = 单目标(rviz goal)、Mode 2 = 参数航点、Mode 3 = 参考路线；
-    │                                  负责重规划、取消/复位、发布 TaskAuthorization
-    ├── src/planner_manager.cpp        规划管理器（A* → B 样条 → 可行性检查 → 输出轨迹）
-    ├── src/scan_planner_node.cpp      节点入口（参数、话题接线）
-    ├── src/closed_loop_controller.cpp 全向闭环跟踪器：接收 Bspline → 发布 cmd_vel（默认话题名 cmd_vel）
-    ├── src/go2_gait_publisher.cpp     四足步态发布（本实车不使用）
-    ├── src/go2_kinematic_sim.cpp      四足运动学仿真（**不用于实车**）
-    ├── src/open_loop_controller.cpp   开环里程计模拟（**不用于实车**，会发布假 odom）
-    ├── launch/                        上游 launch（仿真用；实车请用下节的适配层 launch）
-    ├── config/                        SCAN 参数（栅格分辨率、膨胀、速度/加速度上限、规划权重…）
-    └── scripts/reference_path_publisher.py  上游 Python 参考路线发布器（本仓库改用 C++ 版本）
+| 需要调整的内容 | 文件 |
+|---|---|
+| 启动参数、话题重映射、控制限速同步 | [sentry_scan.launch.py](src/sentry_scan_adapter_cpp/launch/sentry_scan.launch.py) |
+| 输入外参、输入有效性、任务话题 | [sentry_adapter.yaml](src/sentry_scan_adapter_cpp/config/sentry_adapter.yaml) |
+| FSM、地图、运动约束、优化权重 | [sentry_planner.yaml](src/planner/plan_manage/config/sentry_planner.yaml) |
+| 闭环控制器、轴限速、超时 | [sentry_controllers.yaml](src/planner/plan_manage/config/sentry_controllers.yaml) |
+| 显示和目标工具 | [sentry_scan.rviz](src/sentry_scan_adapter_cpp/rviz/sentry_scan.rviz) |
+| Mode 2 航点、Mode 3 示例路线 | [waypoints.example.yaml](src/planner/plan_manage/config/waypoints.example.yaml)、[reference_path.example.yaml](src/planner/plan_manage/config/reference_path.example.yaml) |
 
-src/sentry_scan_adapter_cpp/    ← 实车适配层（本仓库新增，全 C++）
-├── src/rm_input_adapter_node.cpp        实车输入→SCAN：
-│          （真实 TfTransformer 先发 odom、后广播同 stamp 的 TF，按消息时刻查会被误拒）
-│          （xyz 字段/FLOAT32/count/offset/大端/row_step/data 长度），再做刚体变换
-├── src/task_adapter_node.cpp            目标与路线坐标转换：任意 frame → 规划系（未知/空 frame 拒绝）
-├── src/reference_path_publisher_node.cpp Mode 3 参考路线发布（参数 waypoints，等 body_pose 后周期发布）
-├── （本副本已移除）shadow_guard / cmd_gate / input_pause_gate 三个安全节点
-├── launch/sentry_scan_shadow.launch.py  实车启动入口（见第 3 节）
-├── launch/sentry_scan_shadow.rviz       RViz 配置（真实云/适配云/体素占据/膨胀/包络/轨迹/目标）
-├── config/shadow_contract.yaml          适配层与门控的参数模板
-├── config/shadow_test_waypoints.yaml    Mode 2 测试航点
-├── config/shadow_test_reference_path.yaml Mode 3 测试路线
-└── test/test_cloud_layout_logic.cpp     点云布局反例单测（缺字段/错类型/截断/大端等）
-```
-
----
+`src/sentry_scan_adapter_cpp/src` 对接实车和任务输入。`src/planner/plan_manage/src`
+提供 FSM、规划管理器和闭环控制器。栅格地图、A*、B 样条优化、轨迹工具和消息定义分别在
+`plan_env`、`path_searching`、`bspline_opt`、`traj_utils` 和 `scan_planner_msgs`。
 
 ## 3. 构建与启动
 
@@ -116,32 +55,43 @@ cd ~/scan_VI_26_Sentry
 source install/setup.bash        # 每个新终端都要 source
 ```
 
+升级旧工作区时更新外部启动脚本，使用下方入口。规划器和控制器 YAML 的顶层节点名统一为
+`/sentry_scan/scan_planner_node` 和 `/sentry_scan/closed_loop_controller`。
+若车上另存了标定值或控制参数，迁移时保留这些值，并使用新节点名。
+
 ### 启动（直连实车）
 ```bash
 # 先按 VI_27_Navigation 的方式启动 Super-LIO、TfTransformer、uart_node
 # 然后：
-ros2 launch sentry_scan_adapter_cpp sentry_scan_shadow.launch.py start_rviz:=true
+ros2 launch sentry_scan_adapter_cpp sentry_scan.launch.py start_rviz:=true
 # 启动后：跟踪器直接向 /cmd_vel 输出速度 → uart_node → 电控
 ```
-常用参数（`ros2 launch sentry_scan_adapter_cpp sentry_scan_shadow.launch.py --show-args` 看全部）：
+常用参数（`ros2 launch sentry_scan_adapter_cpp sentry_scan.launch.py --show-args` 看全部）：
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `start_rviz` | false | 是否同时启动 RViz（现场建议 true） |
+| `start_rviz` | true | 是否同时启动 RViz |
 | `planning_frame` | odom | 规划系（现场已确认用 odom） |
 | `odom_topic` | `/lio/robo_odom/imu_fre` | 机器人中心 pose（base_footprint）；上游未填 twist |
 | `velocity_topic` | `/lio/odom/imu_fre` | IMU 点速度；适配器转换角速度并补偿杆臂 |
 | `cloud_topic` | `/lio/cloud_world` | odom 系世界点云 |
 | `sensor_pose_topic` | `/lio/odom/lidar_fre` | 与云同 stamp 的 IMU pose；留空时使用雷达 TF |
-| `robot_height` / `robot_radius` | 0.15 / 0.26 | 碰撞包络（现场实测确认的圆柱尺寸） |
+| `robot_height` / `robot_radius` | 0.20 / 0.26 | 车高和半径，单位 m |
+| `body_height` / `inflation_z_up` / `inflation_z_down` | 0.16 / 0.05 / 0.0 | 参考中心高度和上下膨胀距离，单位 m |
 | `safety_margin` | 0.0 | 额外余量 |
-| `navi_mode` | 1 | 1=目标、2=参数航点、3=参考路线 |
-| `controller_cmdvel_topic` | `/cmd_vel` | 跟踪器输出去向（本副本默认直连底盘） |
-| `shadow_guard` / `cmd_gate` / `input_gate` | 无 | 本副本已移除这些安全节点 |
+| `navi_mode` | 3 | 1=目标、2=参数航点、3=参考路线 |
+| `controller_cmdvel_topic` | `/cmd_vel` | 跟踪器输出去向（默认直连底盘） |
+| `keypoints_file` | 空 | Mode 2 必填，规划系机体参考中心坐标 |
+| `reference_path_file` | 空 | Mode 3 可选，地面坐标，默认使用外部路线 |
+
+Mode 2 可使用 `ros2 run scan_planner keypoint_recorder.py` 记录实际航点。录点工具默认订阅
+`/sentry_scan/body_pose`，可用 `--odom` 指定其他里程计话题。启动时传入
+`navi_mode:=2 keypoints_file:=绝对路径`。示例文件仅用于说明参数格式，
+使用前应按场地和坐标系替换坐标。
 
 ### Mode 3 全局任务编号
 
-Mode 3 接入全局规划时，沿用原有底盘输出等参数，增加 `navi_mode:=3`，省略
+Mode 3 接入全局规划时，保持默认模式并省略
 `reference_path_file`。全局规划器向 `/sentry_scan/task/path_in` 周期发布
 `scan_planner_msgs/msg/ReferencePath`；内部 `/sentry_scan/initial_path` 也使用此类型。
 这是消息类型变更，旧的 `nav_msgs/msg/Path` 发布方需要更新。上游 `/lio/path` 是已行驶轨迹，
@@ -239,9 +189,9 @@ path_pub.publish(message)
 - `inflation_z_up/down` 决定障碍点沿 z 的膨胀范围，并不会因为 `robot_height` 非零就自动覆盖整车高度。
   实车 launch 显式指定的薄 z 范围需要结合地面点处理和车体尺寸核对，不能据此假设机器人可越过障碍。
 - 短距离 rest-to-rest 初始化使用 `T=2*sqrt(d/a)`，长距离使用 `(d-v*v/a)/v+2*v/a`，在 `d=v*v/a` 处连续。
-  日志中的 `Need to reallocate time` 只是进入重分配；后续是否出现动态可行性/碰撞失败才决定能否发布。
-- 跟踪器限到 `max_vx=max_vy=0.5` 时，实车应把 `manager.max_vel`、`optimization.max_vel` 同步到 0.5。
-  这些参数在启动时读取；只降低输出限速不会改变轨迹的时间进度。
+  优化后按合速度、合加速度和加加速度上限调整节点间隔。
+- 启动文件取 `manager.max_vel`、`max_vx`、`max_vy` 的最小值作为规划器和控制器的合速度上限，
+  并将 `manager.max_acc` 同步到控制器。参数在启动时生效。
 
 需要保留坡顶复现数据时，可短时记录输入路线、实际位姿、执行轨迹、膨胀层与日志：
 
@@ -252,7 +202,8 @@ ros2 bag record -o slope_debug /sentry_scan/task/path_in /sentry_scan/body_pose 
 ```
 
 Mode 3 同一任务每次刷新都从衔接状态重新生成初值。旧轨迹仍有效且跟踪误差在限值内时，
-衔接点的位置、速度、加速度取自旧轨迹当前时刻。超限或过期时使用实测位置和速度，初始加速度置零。
+衔接点的位置、速度、加速度取自旧轨迹当前时刻。仅位置超限时保留速度和加速度，
+速度超限时限制与实测速度的差值并按比例衰减加速度。旧段过期或未在跟踪时使用实测位置、实测速度和零加速度。
 新初值不拼接旧轨迹的未来段，碰撞重规划也遵循这一规则。
 
 | 参数 | 实车默认值 | 作用 |
@@ -265,7 +216,7 @@ Mode 3 同一任务每次刷新都从衔接状态重新生成初值。旧轨迹�
 仍使用插值后的全局参考段及相应的高度处理。贴合代价按弧长采样，比较样条节点与对应参考点的
 XY 位置，允许绕障时偏离。碰撞检查和运动约束继续生效。时间分配统一拉伸节点间隔。
 
-实车 `sentry_scan_shadow.launch.py` 的 `reference_path_tracking` 默认留空，跟随 YAML。
+实车 `sentry_scan.launch.py` 的 `reference_path_tracking` 默认留空，跟随 YAML。
 显式设置 `reference_path_tracking:=true/false` 只覆盖初始化选项，贴合权重仍从 YAML 读取。
 旧配置若同时设有 `false` 和非零权重，升级后该权重会生效。要完全关闭参考初始化与贴合代价，
 请同时设置 `false` 和 `0.0`。两项参数均在启动时缓存，修改后重启节点，并核对启动日志。
@@ -276,17 +227,17 @@ XY 位置，允许绕障时偏离。碰撞检查和运动约束继续生效。�
 `planner_heartbeat_timeout: 0.5`。规划回调卡住或进程退出、心跳超时时，即使里程计仍正常，
 跟踪器也会输出零速度并遗忘旧轨迹。心跳恢复后仍需新轨迹才会继续运动。
 
-标定参数在 `src/sentry_scan_adapter_cpp/config/shadow_contract.yaml`：
+标定参数在 `src/sentry_scan_adapter_cpp/config/sentry_adapter.yaml`：
 `sensor_pose_offset_xyz` / `sensor_pose_rotation_xyzw` 来自 Super-LIO 的
 `lio.extrinsic.lidar_imu`；`imu_to_body_offset_xyz` 按其源码公式
 `-R_odom_robo * t_odom_robo` 取自 `lio.extrinsic.odom_robo`。默认值对齐上游
 `super_lio/config/livox_360.yaml`。上游更新标定时须同步这些参数。
 
-### 台架/落地前的检查（本副本无软件限幅，务必先做）
+### 台架和落地前的检查
 ```bash
 # 单一速度源：应只有 /sentry_scan/closed_loop_controller 一个发布者
 ros2 topic info -v /cmd_vel
-# 停车手段：Ctrl-C 影子入口即停止发布；电控侧是否自动归零取决于 MCU 看门狗（见第 6 节实测）
+# 停车手段：Ctrl-C 停止启动进程即停止发布；电控侧是否自动归零取决于 MCU 看门狗（见第 6 节实测）
 ```
 
 ---
@@ -305,7 +256,7 @@ ros2 topic info -v /cmd_vel
 
 ### Mode 1：RViz 目标与终端三维目标
 
-使用原来的启动命令，保持 `navi_mode:=1` 即可同时使用两个入口，无需切换参数：
+在启动命令后添加 `navi_mode:=1` 即可同时使用两个入口，无需切换参数：
 
 | 输入 | 话题（`geometry_msgs/msg/PoseStamped`） | 目标高度 |
 |---|---|---|
@@ -349,7 +300,7 @@ ros2 topic echo /sentry_scan/goal_point --field pose.position
 | 输入话题 | `/lio/robo_odom/imu_fre`、`/lio/odom/imu_fre`、`/lio/odom/lidar_fre`、`/lio/cloud_world` |
 | TF | TfTransformer 发布 `odom→base_footprint`；当前源码未发布 IMU/雷达 TF，因此射线原点使用同帧 LIO pose 加外参 |
 | 规划系 | `odom`，对齐 Super-LIO 的 `lio.output.world_frame_id` |
-| 碰撞包络 | 半径 0.26 m、高 0.15 m 的圆柱（已确认，**不得为通过而缩小**） |
+| 碰撞包络 | 默认圆柱半径 0.26 m，垂直膨胀范围由启动参数单独指定 |
 | 速度语义 | `/lio/odom/imu_fre` 的 linear 在 odom，angular 在 IMU；适配器统一到规划系并用 `v_body=v_imu+ω×r` 补偿参考点 |
 | 底盘入口 | `/cmd_vel`（`uart_node` 与 `TfTransformer` 订阅，`geometry_msgs/Twist`，RELIABLE/VOLATILE） |
 | 旋转语义 | RM `uart_node` 把 `linear.z` 当 yaw（仅特殊区域/SCAN 接管分支），`angular.z` 不被使用 |
@@ -359,13 +310,13 @@ ros2 topic echo /sentry_scan/goal_point --field pose.position
 
 ## 6. 安全与停车条件
 
-- 当前 launch 默认向 `/cmd_vel` 输出；启动日志会打印实际输出话题。需要只看候选速度时显式设置 `controller_cmdvel_topic:=cmd_vel_candidate`。
+- 当前 launch 默认向 `/cmd_vel` 输出。离线测试时设置独立的 ROS 域和 `controller_cmdvel_topic:=/sentry_scan/test_cmd_vel`，在启动日志中核对输出话题。
 - 闭环跟踪器执行速度限幅，里程计超时以及实车配置下的规划器心跳超时会归零并清除旧轨迹；
-  本副本没有独立的命令闸门，仍需要单一速度源检查、现场急停和 MCU 看门狗。
+  实车需要单一速度源检查、现场急停和 MCU 看门狗。
 - 接管前必须现场实测（不可引用仿真值）：
   1. 急停方式的停车时间；
   2. **MCU 在速度停发后多久归零**；
-  3. 影子入口进程被杀/崩溃时的停车表现；
+  3. 启动进程被杀/崩溃时的停车表现；
   4. 取消（`planning/reset`）后的停车时限；
   5. `health_ok=false` 或地图停更后的停车时限。
 - 首轮只做**平坦空旷区域**低速（建议 ≤0.2 m/s），不测洞口/坡道/小陀螺。
@@ -377,4 +328,3 @@ ros2 topic echo /sentry_scan/goal_point --field pose.position
 - Super-LIO 外参须与适配器配置一致；本轮验证使用合成输入，尚未验证新上游在实车上的频率、时钟和控制效果。
 - 旋转当前不透传（跟踪器 `yaw_candidate_enabled=false`；RM 的 yaw 走 `linear.z`）。
 - 规划出路径 ≠ 车辆能安全通过；包络/几何参考点已目视确认，但未做标定级验证。
-- 本副本不含仿真包与历史文档；完整证据与决策记录在迁移工作区 `~/adapt_VI_26_Sentry`。

@@ -15,9 +15,10 @@ def generate_test_description():
         package="scan_planner",
         executable="scan_planner_node",
         name="scan_planner_node",
+        namespace="sentry_scan",
         parameters=[
-            os.path.join(root, "config", "planner.yaml"),
-            os.path.join(root, "config", "keypoints.example.yaml"),
+            os.path.join(root, "config", "sentry_planner.yaml"),
+            os.path.join(root, "config", "waypoints.example.yaml"),
         ],
         output="screen",
     )

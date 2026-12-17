@@ -42,6 +42,8 @@ install(TARGETS rm_input_adapter task_adapter reference_path_publisher
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
+  find_package(launch_testing_ament_cmake REQUIRED)
+  add_launch_test(test/test_reference_path_publisher_launch.py TIMEOUT 30)
   ament_add_pytest_test(test_execution_consistency test/test_execution_consistency.py
     PYTHON_EXECUTABLE /usr/bin/python3
     TIMEOUT 60
@@ -75,7 +77,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_cloud_layout_logic ${PCL_LIBRARIES})
 endif()
 
-install(DIRECTORY launch config
-  DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY config rviz DESTINATION share/${PROJECT_NAME})
+install(FILES launch/sentry_scan.launch.py DESTINATION share/${PROJECT_NAME}/launch)
 
 ament_package()

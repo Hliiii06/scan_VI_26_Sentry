@@ -6,7 +6,6 @@
   ros__parameters:
     # ---- 坐标系 ----
     planning_frame: odom          # super_lio/config/livox_360.yaml 的 lio.output.world_frame_id
-    task_frame: map               # 任务/路线系；用于 map→odom 跳变监测
     body_frame: base_footprint    # /lio/robo_odom/imu_fre 的机器人中心参考点
     sensor_frame: lidar_link      # 雷达射线原点 frame
     body_center_offset_xyz: ""    # body_frame -> 规划参考中心的杆臂（米），空=不加偏移
@@ -40,14 +39,9 @@
     tf_lookup_timeout: 0.0      # 非阻塞；>0 会在单线程 executor 里阻塞 TF 订阅
     tf_future_tolerance: 0.15   # 仅用于仍需查询 TF 的输入；点云/射线原点默认按 stamp 配对
     odom_in_planning_frame: true  # 直接使用机器人中心 pose，不再次应用雷达/IMU 外参
-    require_tf: true
     cloud_assume_planning_frame: false   # true 时不再对 cloud 做 TF（仅当确认云已在规划系）
 
-    # ---- 定位跳变 / 失效锁止 ----
-    monitor_task_frame: true
-    localization_jump_translation: 0.5   # 米；超过即判跳变
-    localization_jump_rotation: 0.35     # 弧度
-    jump_latch_duration: 0.0             # 0 = 锁止到整组重启（影子阶段默认）
+    # ---- 输入失效时撤销任务 ----
     reset_on_unhealthy: true             # 失效时发布 planning/reset 撤销任务
     reset_repeat_period: 1.0
 
@@ -67,26 +61,6 @@
     path_out_topic: initial_path     # 同类型的 FSM Mode3 输入；只变换内层 Path，保留类型和编号
     tf_lookup_timeout: 0.0
     tf_future_tolerance: 0.05
-    odom_in_planning_frame: true   # 同上：任务适配层不需要，保留以便对照
     max_source_age: 1.0
     max_future_stamp: 0.05
     empty_frame_is_planning: false   # 只有确认发布者真的用规划系时才置 true
-
-/sentry_scan/shadow_guard:
-  ros__parameters:
-    health_topic: health_ok
-    candidate_topic: cmd_vel_candidate
-    shadow_topic: cmd_vel_shadow
-    body_pose_topic: body_pose
-    max_health_age: 0.5
-    max_body_age: 0.5
-    max_vx: 1.0                   # 来自 RM MPPI Omni 采样上限，用户已确认
-    max_vy: 1.0
-    max_wz: 1.5
-    zero_yaw_candidate: true      # 影子阶段不透传 yaw 候选，MCU 保留朝向所有权
-    cloud_update_topic: grid_map/cloud_update  # 规划地图"真的接受了新点云"的心跳
-    max_map_age: 0.5              # 心跳超过该时间：始终输出零 + 撤销任务并锁止，直到新任务
-    output_rate: 20.0
-    record: true
-    log_dir: log/shadow
-    graph_check_period: 1.0       # 周期检查 ROS 图里是否出现 /cmd_vel 发布者

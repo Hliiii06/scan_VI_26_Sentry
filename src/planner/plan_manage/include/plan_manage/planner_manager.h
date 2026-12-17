@@ -58,7 +58,7 @@ namespace scan_planner
     std::vector<Eigen::Vector3d> local_reference_path_;
 
     // 地形跟随的 z 参考：让局部轨迹每个点的 z 由同一张地面网格决定，
-    // 与运动模拟器的 z 语义一致（不再是起终点之间的线性插值）。
+    // 使用地面网格插值计算轨迹高度。
     // 网格未覆盖的点回退到线性参考，并统计数量供告警。
     bool applyTerrainZReference(std::vector<Eigen::Vector3d> &points, double start_z,
                                 double target_z, int &out_of_grid_count);

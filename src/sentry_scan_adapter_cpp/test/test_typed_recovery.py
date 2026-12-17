@@ -119,7 +119,7 @@ def test_normal_updates_temporary_stop_and_correlated_recovery(tmp_path, trackin
         pub = driver.node.create_publisher(ReferencePath, "task/path_in", 10)
         reset_pub = driver.node.create_publisher(Bool, "planning/reset", 10)
         source = Path(get_package_share_directory("scan_planner")) / "config/sentry_planner.yaml"
-        params = yaml.safe_load(source.read_text())["/sentry_sim/scan_planner_node"]["ros__parameters"]
+        params = yaml.safe_load(source.read_text())["/sentry_scan/scan_planner_node"]["ros__parameters"]
         params.update({"fsm.navi_mode": 3, "fsm.max_replan_fail_count": 2,
             "grid_map.frame_id": "odom", "visualization_frame_id": "odom",
             "grid_map.ground_height": -2.0, "grid_map.body_height": 0.075,
@@ -186,6 +186,13 @@ def test_normal_updates_temporary_stop_and_correlated_recovery(tmp_path, trackin
             pub.publish(route())
             driver.wait(lambda: len(curves) > before, feed=feed)
         assert globals_count() == 3
+        # A stationary vehicle falls behind the two straight segments. The planner
+        # re-anchors position while retaining a velocity limited by the handoff bound.
+        assert math.dist(sample_bspline(curves[-1], 2)[0], (position_x, 0.0, 0.075)) < 0.01
+        # Match that velocity before testing the in-tolerance turn handoff. Otherwise
+        # the velocity error alone can legitimately trigger another re-anchor.
+        measured_speed = params["fsm.handoff_velocity"]
+        spin(0.1)
         before = len(curves)
         pub.publish(route(True))
         driver.wait(lambda: globals_count() == 4 and len(curves) > before, feed=feed)
@@ -195,8 +202,7 @@ def test_normal_updates_temporary_stop_and_correlated_recovery(tmp_path, trackin
         sample = round(min(1.0, max(0.0, (stamp(new.start_time) - stamp(old.start_time)) / duration)) * 1000)
         expected_start = sample_bspline(old, 1001)[sample]
         optimized_start = sample_bspline(new, 2)[0]
-        # The existing fitter uses soft boundary constraints. Distinguish the retained
-        # virtual-trajectory start from a fresh odometry start without testing that fitter.
+        # The spline fit has soft boundary constraints. Check which start it follows.
         assert math.dist(optimized_start, expected_start) < math.dist(
             optimized_start, (position_x, 0.0, 0.075))
 

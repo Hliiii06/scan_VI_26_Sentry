@@ -127,7 +127,7 @@ namespace scan_planner
       if (!node->has_parameter(name)) node->declare_parameter<double>(name, default_value);
       return node->get_parameter(name).as_double();
     };
-    // 地形跟随：与运动模拟器读同一个网格文件，保证两侧 z 语义一致。
+    // 启用地形跟随时加载地面高度网格。
     const auto get_string = [node](const std::string &name, const std::string &default_value) {
       if (!node->has_parameter(name)) node->declare_parameter<std::string>(name, default_value);
       return node->get_parameter(name).as_string();
@@ -142,7 +142,7 @@ namespace scan_planner
       RCLCPP_INFO(node->get_logger(),
                   "Planner terrain following ENABLED from %s: ground z in [%.3f, %.3f] m, "
                   "grid x[%.2f, %.2f] y[%.2f, %.2f], body height %.3f m; local trajectory z "
-                  "will follow the same grid as the simulator",
+                  "follows the height grid",
                   ground_file.c_str(), ground_map_.minHeight(), ground_map_.maxHeight(),
                   ground_map_.minX(), ground_map_.maxX(), ground_map_.minY(), ground_map_.maxY(),
                   body_height_);

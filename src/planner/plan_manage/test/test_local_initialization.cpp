@@ -58,7 +58,7 @@ TEST(LocalInitialization, ExpiredTrajectoryUsesFreshPolynomialInsteadOfEmptyTail
     options.arguments({"--ros-args", "--params-file",
         ament_index_cpp::get_package_share_directory("scan_planner") + "/config/sentry_planner.yaml"});
     options.parameter_overrides({rclcpp::Parameter("manager.reference_path_tracking", false)});
-    auto node = std::make_shared<rclcpp::Node>("scan_planner_node", "/sentry_sim", options);
+    auto node = std::make_shared<rclcpp::Node>("scan_planner_node", "/sentry_scan", options);
     auto visualization = std::make_shared<scan_planner::PlanningVisualization>(node.get());
     scan_planner::SCANPlannerManager manager;
     manager.initPlanModules(node.get(), visualization);
@@ -88,7 +88,7 @@ TEST(LocalInitialization, ShortTargetsAndChangingHeadingRemainFeasible)
     options.arguments({"--ros-args", "--params-file",
         ament_index_cpp::get_package_share_directory("scan_planner") + "/config/sentry_planner.yaml"});
     options.parameter_overrides({rclcpp::Parameter("manager.reference_path_tracking", false)});
-    auto node = std::make_shared<rclcpp::Node>("scan_planner_node", "/sentry_sim", options);
+    auto node = std::make_shared<rclcpp::Node>("scan_planner_node", "/sentry_scan", options);
     auto visualization = std::make_shared<scan_planner::PlanningVisualization>(node.get());
     scan_planner::SCANPlannerManager manager;
     manager.initPlanModules(node.get(), visualization);

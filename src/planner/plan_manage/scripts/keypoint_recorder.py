@@ -128,7 +128,8 @@ class KeypointRecorder(Node):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--odom", default="/LIO/odom_vehicle")
+    parser.add_argument("--odom", default="/sentry_scan/body_pose",
+                        help="Odometry topic (default: %(default)s)")
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
     arguments = parser.parse_args(remove_ros_args(args=sys.argv)[1:])
     rclpy.init(args=sys.argv)

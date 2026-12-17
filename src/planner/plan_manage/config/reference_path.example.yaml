@@ -1,0 +1,10 @@
+# Mode 3 示例。使用路线地面 XYZ，规划器会叠加 body_height。
+/sentry_scan/reference_path_publisher:
+  ros__parameters:
+    frame_id: odom
+    publish_delay_sec: 0.5
+    waypoints:
+      [0.00, 0.00, 0.0,
+       1.50, 0.00, 0.0,
+       1.50, 1.50, 0.0,
+       0.00, 1.50, 0.0]

@@ -1,0 +1,7 @@
+# Mode 2 示例。使用规划坐标系中的机体参考中心 XYZ，按场地替换。
+/sentry_scan/scan_planner_node:
+  ros__parameters:
+    fsm.navi_mode: 2
+    fsm.waypoints:
+      [1.50, 1.50, 0.10,
+       -1.50, 1.50, 0.10]

@@ -1,13 +1,5 @@
-# 全向哨兵 SCAN 规划参数（PCD/RViz 闭环仿真）
-#
-# 参数来源
-#   机器人外形：用户给定 —— 半径 0.26 m、高 0.25 m。
-#   速度上限：VI_26_Sentry/src/hnurm_navigation/params/nav2_params.yaml 中
-#            controller_server.FollowPath（nav2_mppi_controller::MPPIController，
-#            motion_model: Omni）的采样上限：vx ∈ [-1.0, 1.0]、|vy| ≤ 1.0、
-#            |wz| ≤ 1.5，controller_frequency 100 Hz。
-#   未由用户给出的量（安全余量、加速度上限）保持 0 / SCAN 原值，并显式标注，不臆造实车阈值。
-/sentry_sim/scan_planner_node:
+# 实车局部规划器。启动文件按 navi_mode、规划坐标系和车体尺寸覆盖对应参数。
+/sentry_scan/scan_planner_node:
   ros__parameters:
     use_sim_time: false
 
@@ -46,8 +38,7 @@
     grid_map.double_cylinder_offset: 0.0
     grid_map.safety_margin: 0.0
 
-    # 机体高 0.25 m。轨迹参考面取机体中心 z = 0.125，上下各扩 0.125 m，
-    # 于是碰撞查询覆盖完整的 [0, 0.25] 机体高度带（地面已被 map_pub 过滤到 z=0）。
+    # 实车启动时由 body_height、inflation_z_up、inflation_z_down 覆盖。
     grid_map.body_height: 0.15
     grid_map.obstacles_inflation_z_up: 0.0
     grid_map.obstacles_inflation_z_down: 0.0

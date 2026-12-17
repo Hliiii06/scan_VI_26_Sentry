@@ -12,12 +12,13 @@ import pytest
 @pytest.mark.launch_test
 def generate_test_description():
     config = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "config", "planner.yaml")
+        os.path.join(os.path.dirname(__file__), "..", "config", "sentry_planner.yaml")
     )
     planner = launch_ros.actions.Node(
         package="scan_planner",
         executable="scan_planner_node",
         name="scan_planner_node",
+        namespace="sentry_scan",
         parameters=[config],
         output="screen",
     )

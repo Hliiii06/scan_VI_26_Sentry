@@ -37,27 +37,16 @@ target_include_directories(scan_planner_node PRIVATE include)
 ament_target_dependencies(scan_planner_node ${scan_planner_dependencies})
 target_link_libraries(scan_planner_node Eigen3::Eigen)
 
-foreach(target open_loop_controller closed_loop_controller go2_kinematic_sim go2_gait_publisher)
-  add_executable(${target} src/${target}.cpp)
-  target_include_directories(${target} PRIVATE include)
-  ament_target_dependencies(${target}
-    bspline_opt geometry_msgs nav_msgs rclcpp scan_planner_msgs sensor_msgs
-    std_msgs tf2 tf2_geometry_msgs tf2_ros)
-  target_link_libraries(${target} Eigen3::Eigen)
-endforeach()
+add_executable(closed_loop_controller src/closed_loop_controller.cpp)
+ament_target_dependencies(closed_loop_controller
+  bspline_opt geometry_msgs nav_msgs rclcpp scan_planner_msgs
+  std_msgs tf2 tf2_geometry_msgs)
+target_link_libraries(closed_loop_controller Eigen3::Eigen)
 
-install(TARGETS
-  scan_planner_node open_loop_controller closed_loop_controller
-  go2_kinematic_sim go2_gait_publisher
-  DESTINATION lib/${PROJECT_NAME})
+install(TARGETS scan_planner_node closed_loop_controller DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)
-install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME} OPTIONAL)
-install(FILES launch/default.rviz launch/sentry_sim.rviz
-  DESTINATION share/${PROJECT_NAME}/rviz OPTIONAL)
-install(PROGRAMS
-  scripts/keypoint_recorder.py
-  scripts/reference_path_publisher.py
-  DESTINATION lib/${PROJECT_NAME} OPTIONAL)
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
+install(PROGRAMS scripts/keypoint_recorder.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
@@ -87,14 +76,8 @@ if(BUILD_TESTING)
     PYTHON_EXECUTABLE /usr/bin/python3
     TIMEOUT 30
     ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
-  ament_add_pytest_test(
-    test_reference_path_publisher_unit
-    test/test_reference_path_publisher_unit.py
-    PYTHON_EXECUTABLE /usr/bin/python3
-    ENV PYTEST_DISABLE_PLUGIN_AUTOLOAD=1)
   set(ENV{PYTEST_DISABLE_PLUGIN_AUTOLOAD} "${_pytest_disable_plugin_autoload}")
   add_launch_test(test/test_planner_startup.py TIMEOUT 30)
-  add_launch_test(test/test_reference_path_publisher_launch.py TIMEOUT 30)
   add_launch_test(test/test_waypoint_parameters.py TIMEOUT 30)
 endif()
 

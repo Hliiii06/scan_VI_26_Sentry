@@ -80,7 +80,6 @@ namespace scan_planner
     bool trigger_, have_target_, have_odom_;
     bool preset_started_{false};
     bool rviz_height_ready_;
-    bool go2_execution_frozen_;
     // 取消请求标志：在 execFSMCallback 中统一处理，保证状态机时序一致。
     bool reset_requested_{false};
     bool enable_fail_safe_, need_hover_stop_;
@@ -97,7 +96,6 @@ namespace scan_planner
     rclcpp::Time last_odom_receive_time_{0, 0, RCL_ROS_TIME};
     rclcpp::Time normal_paths_after_{0, 0, RCL_ROS_TIME};
     double recovery_path_max_age_{1.0}, recovery_odom_timeout_{0.5};
-    rclcpp::Time last_freeze_update_time_;
 
     Eigen::Vector3d odom_pos_, odom_vel_, odom_acc_; // odometry state
     Eigen::Quaterniond odom_orient_;
@@ -116,7 +114,6 @@ namespace scan_planner
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_, goal_3d_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<scan_planner_msgs::msg::ReferencePath>::SharedPtr path_sub_;
-    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr go2_execution_frozen_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr reset_sub_;
     // 任务授权：取消后必须重新授权才允许执行。仅靠时间戳推断新旧任务不完整，
     // 因此增加显式信号；transient_local 保证后启动的执行端也能收到当前状态。
@@ -164,7 +161,6 @@ namespace scan_planner
     void publishSelfInflationMarker();
     double getOdomYaw() const;
     double estimateYawFromSegment(const Eigen::Vector3d &from, const Eigen::Vector3d &to) const;
-    void updateLocalTrajTimeFreeze();
 
     /* ROS functions */
     void execFSMCallback();
@@ -173,7 +169,6 @@ namespace scan_planner
                             bool use_message_height);
     void pathCallback(const scan_planner_msgs::msg::ReferencePath::ConstSharedPtr &msg);
     void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
-    void go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
     void resetCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
     void resetTask();
     void publishTaskActive(bool active);

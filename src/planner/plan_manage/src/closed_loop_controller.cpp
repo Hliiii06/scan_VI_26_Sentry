@@ -67,8 +67,7 @@ public:
     planner_heartbeat_timeout_ = declare_parameter<double>("planner_heartbeat_timeout", 0.5);
     if (!std::isfinite(planner_heartbeat_timeout_) || planner_heartbeat_timeout_ <= 0.0)
       throw std::runtime_error("planner_heartbeat_timeout must be finite and positive");
-    // 影子接入：不透传 yaw 候选（MCU 保留朝向所有权）。默认 true 保持仿真行为不变，
-    // 也不把 wz 偷塞进 linear.z —— 只是把 angular.z 置零。
+    // 实车由 MCU 控制朝向，启动文件关闭角速度输出。
     yaw_candidate_enabled_ = declare_parameter<bool>("yaw_candidate_enabled", true);
 
     // 三个对yaml取值的判断
@@ -103,7 +102,6 @@ public:
             have_planner_heartbeat_ = true;
           }
         });
-    execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
     last_command_time_ = now();
     cmd_timer_ = create_wall_timer(std::chrono::milliseconds(10),
                                    std::bind(&ClosedLoopController::cmdCallback, this));
@@ -159,14 +157,6 @@ private:
   }
 
   // 功能函数
-  void publishExecutionFrozen(bool frozen)
-  {
-    std_msgs::msg::Bool msg;
-    msg.data = frozen;
-    execution_frozen_pub_->publish(msg);
-  }
-
-  // 功能函数
   void clearTrajectory(const std::string &reason)
   {
     if (receive_traj_)
@@ -199,7 +189,6 @@ private:
       if (pending_ && pending_->task_id <= revoked_up_to_) pending_.reset();
       task_active_ = false;
       clearTrajectory("task revoked");
-      publishExecutionFrozen(false);
       publishStop();
       return;
     }
@@ -242,7 +231,6 @@ private:
     pending_.reset();
     lockOutLocally("cancel received");
     clearTrajectory("reset requested; stopping and forgetting the active trajectory");
-    publishExecutionFrozen(false);
     publishStop();
     RCLCPP_WARN(get_logger(),
                 "Cancel latched at %.3f; trajectories older than this will be rejected",
@@ -464,14 +452,12 @@ private:
                           "Planner heartbeat missing or stale; stopping and clearing trajectory");
       report(Status::INTERRUPTED);
       clearTrajectory("planner heartbeat stale");
-      publishExecutionFrozen(false);
       publishStop();
       return;
     }
 
     if (!receive_traj_ || !have_odom_)
     {
-      publishExecutionFrozen(false);
       publishStop();
       return;
     }
@@ -480,7 +466,6 @@ private:
     {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                            "Task is not authorized; holding position");
-      publishExecutionFrozen(false);
       publishStop();
       return;
     }
@@ -493,7 +478,6 @@ private:
       // 输入失效时立即停止并遗忘轨迹，恢复后不会重新激活旧命令。
       report(Status::INTERRUPTED);
       clearTrajectory("odometry input stale");
-      publishExecutionFrozen(false);
       publishStop();
       return;
     }
@@ -543,7 +527,6 @@ private:
       completed_traj_start_time_ = accepted_traj_start_time_;
       have_completed_trajectory_ = true;
       clearTrajectory(reached ? "goal reached" : "trajectory expired");
-      publishExecutionFrozen(false);
       publishStop();
       return;
     }
@@ -552,7 +535,6 @@ private:
     if (!yaw_candidate_enabled_)
       command.angular.z = 0.0;
 
-    publishExecutionFrozen(false);
     last_command_ << c * command.linear.x - s * command.linear.y,
                      s * command.linear.x + c * command.linear.y;
     last_command_time_ = current_time;
@@ -564,7 +546,6 @@ private:
   bool require_planner_heartbeat_{false}, have_planner_heartbeat_{false};
   double planner_heartbeat_timeout_{0.5};
   rclcpp::Time last_planner_heartbeat_{0, 0, RCL_ROS_TIME};
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr execution_frozen_pub_;
   rclcpp::Subscription<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr reset_sub_;

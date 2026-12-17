@@ -6,7 +6,7 @@ Super-LIO 位姿、速度、点云 → rm_input_adapter → body_pose / sensor_p
 
 目标/ReferencePath 经 task_adapter 转换到规划系（默认 odom），保留 NORMAL/RECOVERY 和恢复编号。
 Mode3 正常接收全局周期更新；失败达上限后锁存停车，匹配 RECOVERY 验证通过才恢复执行。
-Mode 2 航点直接使用规划系坐标；Mode 3 默认接收外部 Path，显式给出
+Mode 2 航点直接使用规划系坐标；Mode 3 默认接收外部 ReferencePath，显式给出
 reference_path_file 时才启动 YAML 路线发布器，周期输入持续触发重规划。
 
 点云射线原点来自同 stamp 的 /lio/odom/lidar_fre 与配置外参，默认不依赖
@@ -32,11 +32,7 @@ def _as_bool(value):
 
 
 def _params_from_file(yaml_path):
-    """读取参数文件里所有节点的 ros__parameters（用于航点/参考路线这类只有一段的文件）。
-
-    这些示例文件里的 key 是 `/sentry_sim/<node>`，直接作为 params-file 传给
-    `/sentry_scan/<node>` 不会生效，因此在这里按键名无关的方式取出并作为 dict 覆盖。
-    """
+    """读取单个航点或参考路径文件，兼容录点工具生成的无命名空间节点名。"""
     with open(yaml_path) as handle:
         data = yaml.safe_load(handle) or {}
     merged = {}
@@ -46,29 +42,19 @@ def _params_from_file(yaml_path):
     return merged
 
 
-def _namespace_params(yaml_path, node_name, overrides):
-    """读取仿真/共享 YAML 中该节点名的参数块，并叠加影子覆盖。
-
-    复用 `sentry_planner.yaml` / `sentry_controllers.yaml` 作为参数的**唯一来源**，
-    只把命名空间从 /sentry_sim 换成 /sentry_scan，避免复制一份会漂移的配置。
-    """
+def _node_params(yaml_path, node_name):
+    """加载实车节点对应的参数，启动覆盖项在构建 Node 时统一合并。"""
     with open(yaml_path) as handle:
-        data = yaml.safe_load(handle) or {}
-    block = {}
-    for key, value in data.items():
-        if key.split("/")[-1] == node_name and isinstance(value, dict):
-            block.update(value.get("ros__parameters", {}))
-    block.update(overrides)
-    return block
+        return yaml.safe_load(handle)[f"/{NAMESPACE}/{node_name}"]["ros__parameters"]
 
 
 def _setup(context):
     adapter_share = get_package_share_directory("sentry_scan_adapter_cpp")
     scan_share = get_package_share_directory("scan_planner")
-    contract_yaml = os.path.join(adapter_share, "config", "shadow_contract.yaml")
+    adapter_yaml = os.path.join(adapter_share, "config", "sentry_adapter.yaml")
     planner_yaml = os.path.join(scan_share, "config", "sentry_planner.yaml")
     controllers_yaml = os.path.join(scan_share, "config", "sentry_controllers.yaml")
-    rviz_config = os.path.join(adapter_share, "launch", "sentry_scan_shadow.rviz")
+    rviz_config = os.path.join(adapter_share, "rviz", "sentry_scan.rviz")
 
     def value(name):
         return LaunchConfiguration(name).perform(context)
@@ -87,7 +73,6 @@ def _setup(context):
         raise RuntimeError("reference_path_file must reference an existing YAML")
 
     planning_frame = value("planning_frame")
-    task_frame = value("task_frame")
     body_frame = value("body_frame")
     sensor_frame = value("sensor_frame")
     use_sim_time = _as_bool(value("use_sim_time"))
@@ -117,21 +102,19 @@ def _setup(context):
     strict_pairing = _as_bool(value("strict_sensor_pairing"))
     pairing_tolerance = float(value("sensor_pairing_tolerance"))
     start_rviz = _as_bool(value("start_rviz"))
-    log_dir = os.path.expanduser(value("shadow_log_dir"))
     # 默认保留 YAML；只有显式给出启动参数时才覆盖贴合开关。
     tracking_arg = value("reference_path_tracking").strip()
     tracking_overrides = ({"manager.reference_path_tracking": _as_bool(tracking_arg)}
                           if tracking_arg else {})
 
-    # 直连实车版本：适配器直接消费实车话题（断流闸门与命令闸门已移除）
     adapter_odom = value("odom_topic")
     adapter_velocity = value("velocity_topic")
     adapter_cloud = value("cloud_topic")
 
     common = {"use_sim_time": use_sim_time}
     # Keep the planar speed envelope within both body-axis limits for all yaw angles.
-    planner = _namespace_params(planner_yaml, "scan_planner_node", {})
-    controller = _namespace_params(controllers_yaml, "closed_loop_controller", {})
+    planner = _node_params(planner_yaml, "scan_planner_node")
+    controller = _node_params(controllers_yaml, "closed_loop_controller")
     speed = min(planner["manager.max_vel"], controller["max_vx"], controller["max_vy"])
     nodes = [
         LogInfo(msg="Super-LIO -> SCAN -> closed_loop_controller; cmd_vel output: "
@@ -144,8 +127,8 @@ def _setup(context):
             package="sentry_scan_adapter_cpp", executable="rm_input_adapter",
             name="rm_input_adapter",
             namespace=NAMESPACE, output="screen",
-            parameters=[contract_yaml, common, {
-                "planning_frame": planning_frame, "task_frame": task_frame,
+            parameters=[adapter_yaml, common, {
+                "planning_frame": planning_frame,
                 "body_frame": body_frame, "sensor_frame": sensor_frame,
                 "velocity_frame": value("velocity_frame"),
                 "odom_topic": adapter_odom,
@@ -157,7 +140,6 @@ def _setup(context):
                 "max_receive_age": float(value("max_receive_age")),
                 "tf_future_tolerance": float(value("tf_future_tolerance")),
                 "odom_in_planning_frame": _as_bool(value("odom_in_planning_frame")),
-                "require_tf": _as_bool(value("require_tf")),
                 "require_center_velocity": _as_bool(value("require_center_velocity")),
                 "cloud_assume_planning_frame": _as_bool(value("cloud_assume_planning_frame")),
             }],
@@ -167,7 +149,8 @@ def _setup(context):
             namespace=NAMESPACE, output="screen",
             remappings=[("move_base_simple/goal", "goal")],
             parameters=[
-                _namespace_params(planner_yaml, "scan_planner_node", {
+                {
+                    **planner,
                     **common,
                     "fsm.navi_mode": navi_mode,
                     "manager.max_vel": speed,
@@ -188,13 +171,14 @@ def _setup(context):
                     "grid_map.obstacles_inflation_z_up": z_up,
                     "grid_map.obstacles_inflation_z_down": z_down,
                     "visualization_frame_id": planning_frame,
-                }),
+                },
             ] + ([_params_from_file(keypoints_file)] if keypoints_file else []),
         ),
         Node(
             package="scan_planner", executable="closed_loop_controller", name="closed_loop_controller",
             namespace=NAMESPACE, output="screen",
-            parameters=[_namespace_params(controllers_yaml, "closed_loop_controller", {
+            parameters=[{
+                **controller,
                 **common,
                 "max_speed": speed,
                 "max_acc": planner["manager.max_acc"],
@@ -204,19 +188,19 @@ def _setup(context):
                 "spin_rate": 0.0,
                 # 直连实车：MCU 保留朝向所有权，不接管 yaw
                 "yaw_candidate_enabled": False,
-            })],
+            }],
             remappings=[("cmd_vel", value("controller_cmdvel_topic"))],
         ),
         Node(
             package="sentry_scan_adapter_cpp", executable="task_adapter", name="task_adapter",
             namespace=NAMESPACE, output="screen",
-            parameters=[contract_yaml, common, {"planning_frame": planning_frame}],
+            parameters=[adapter_yaml, common, {"planning_frame": planning_frame}],
         ),
     ]
 
     # 不加载地面网格，也不预设初始位姿：Mode 1 的 RViz 目标高度沿用初始 body_pose z
     # （grid_map.ground_grid_file 为空时的既有语义），真实初始位姿由输入决定。
-    # Mode 3 默认消费外部全局 Path；仅显式提供 YAML 时启动内置路线发布器。
+    # Mode 3 默认消费外部全局 ReferencePath；仅显式提供 YAML 时启动内置路线发布器。
     if navi_mode == 3 and reference_path_file:
         nodes.append(Node(
             package="sentry_scan_adapter_cpp", executable="reference_path_publisher",
@@ -228,7 +212,7 @@ def _setup(context):
     if start_rviz and not os.path.exists(rviz_config):
         # 不静默失败：配置缺失时 rviz2 会打开一个空显示列表，很难排查。
         print("[WARN] start_rviz:=true 但找不到 RViz 配置: %s\n"
-              "       请先 `scripts/build.sh` 重新安装（setup.py 需包含 launch/*.rviz）；"
+              "       请先 `./build.sh` 重新安装 RViz 配置；"
               "或先用 start_rviz:=false 启动。" % rviz_config)
     if start_rviz:
         nodes.append(Node(
@@ -246,11 +230,10 @@ def generate_launch_description():
         DeclareLaunchArgument("keypoints_file", default_value="",
                               description="navi_mode=2 的航点参数 YAML（机体参考中心 XYZ）"),
         DeclareLaunchArgument("reference_path_file", default_value="",
-                              description="navi_mode=3 可选参考路线 YAML（地面 z）；留空仅接收外部 Path"),
+                              description="navi_mode=3 可选参考路线 YAML（地面 z）；留空仅接收外部 ReferencePath"),
         DeclareLaunchArgument("reference_path_tracking", default_value="",
                               description="留空跟随 YAML，true 沿参考段初始化，false 使用多项式初始化。贴合权重由 YAML 独立设置"),
         DeclareLaunchArgument("planning_frame", default_value="odom"),
-        DeclareLaunchArgument("task_frame", default_value="map"),
         DeclareLaunchArgument("body_frame", default_value="base_footprint"),
         DeclareLaunchArgument("sensor_frame", default_value="lidar_link"),
         DeclareLaunchArgument("velocity_frame", default_value="odom"),
@@ -267,7 +250,6 @@ def generate_launch_description():
                               description="同一时刻 TF 与消息并发到达时，允许用最新 TF 顶替的最大偏差"),
         DeclareLaunchArgument("odom_in_planning_frame", default_value="true",
                               description="里程计消息已在规划系时直接使用 Super-LIO 机器人中心位姿"),
-        DeclareLaunchArgument("require_tf", default_value="true"),
         DeclareLaunchArgument("require_center_velocity", default_value="false",
                               description="true = 没有杆臂补偿时拒绝速度（twist 置零）"),
         DeclareLaunchArgument("cloud_assume_planning_frame", default_value="false"),
@@ -282,10 +264,6 @@ def generate_launch_description():
         DeclareLaunchArgument("strict_sensor_pairing", default_value="true",
                               description="GridMap 要求云与其射线原点按时间戳配对"),
         DeclareLaunchArgument("sensor_pairing_tolerance", default_value="0.02"),
-        DeclareLaunchArgument("map_update_topic", default_value="grid_map/cloud_update",
-                              description="规划地图接受新点云的心跳话题"),
-        DeclareLaunchArgument("max_map_age", default_value="0.5",
-                              description="心跳超过该时间影子输出归零"),
         DeclareLaunchArgument("start_rviz", default_value="true"),
         DeclareLaunchArgument("controller_cmdvel_topic", default_value="/cmd_vel",
                               description="跟踪器 Twist 输出；匹配 VI_27_Navigation UART 的 twist_topic"),
@@ -293,7 +271,5 @@ def generate_launch_description():
                               description="仅回放时为 true，且必须有 /clock"),
         DeclareLaunchArgument("replay", default_value="false",
                               description="true = 回放模式：要求隔离的 ROS_DOMAIN_ID 与 use_sim_time"),
-        DeclareLaunchArgument("shadow_log_dir", default_value="log/shadow",
-                              description="影子候选速度记录目录（相对当前工作目录）"),
         OpaqueFunction(function=_setup),
     ])

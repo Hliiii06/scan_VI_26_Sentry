@@ -62,7 +62,7 @@ def plan_reference(tmp_path, with_obstacle, reference_tracking=True, weight=None
                                         qos_profile_sensor_data)
         path_pub = driver.node.create_publisher(ReferencePath, "initial_path", 1)
         source = Path(get_package_share_directory("scan_planner")) / "config/sentry_planner.yaml"
-        params = yaml.safe_load(source.read_text())["/sentry_sim/scan_planner_node"]["ros__parameters"]
+        params = yaml.safe_load(source.read_text())["/sentry_scan/scan_planner_node"]["ros__parameters"]
         params.update({"fsm.navi_mode": 3, "grid_map.frame_id": "odom",
                        "manager.reference_path_tracking": reference_tracking,
                        # Keep the corner inside one horizon for a controlled on/off comparison.
@@ -181,7 +181,7 @@ def test_repeated_turn_into_slope(tmp_path, degrees, spacing, start_x):
         for exe, filename in [("scan_planner_node", "sentry_planner.yaml"),
                               ("closed_loop_controller", "sentry_controllers.yaml")]:
             params = yaml.safe_load((config / filename).read_text())[
-                "/sentry_sim/" + exe]["ros__parameters"]
+                "/sentry_scan/" + exe]["ros__parameters"]
             if exe == "scan_planner_node":
                 params.update({"fsm.navi_mode": 3, "manager.reference_path_tracking": False,
                                "grid_map.frame_id": "odom", "grid_map.ground_height": -2.0,

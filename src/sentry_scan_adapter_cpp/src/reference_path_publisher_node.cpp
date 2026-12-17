@@ -1,5 +1,5 @@
-// Mode 3 参考路线发布器（C++）：等价于原 Python 版 reference_path_publisher.py。
-// 语义一致：参数 waypoints（x,y,z 展开的 double 数组）、frame_id、publish_delay_sec；
+// Mode 3 可选的 YAML 参考路线发布器。
+// 参数 waypoints（x,y,z 展开的 double 数组）、frame_id、publish_delay_sec；
 // 等 odom/body_pose 出现后再周期（1 Hz）发布 initial_path（地面 z，body_height 由 SCAN 加一次），
 // 保证后来启动的 FSM 也能拿到路线（transient_local）。
 #include <chrono>

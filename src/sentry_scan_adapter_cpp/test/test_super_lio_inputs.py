@@ -208,7 +208,7 @@ def test_super_lio_frames_velocity_and_cloud_pairing(driver):
 def test_super_lio_mode3_produces_control_commands(driver, stall_planner):
     driver.adapter()
     config = Path(get_package_share_directory("scan_planner")) / "config/sentry_planner.yaml"
-    params = yaml.safe_load(config.read_text())["/sentry_sim/scan_planner_node"]["ros__parameters"]
+    params = yaml.safe_load(config.read_text())["/sentry_scan/scan_planner_node"]["ros__parameters"]
     params.update({"fsm.navi_mode": 3, "grid_map.frame_id": "odom",
                    "visualization_frame_id": "odom", "grid_map.ground_height": -2.0,
                    "grid_map.body_height": 0.075, "grid_map.need_extrinsic": False,

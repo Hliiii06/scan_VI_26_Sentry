@@ -34,7 +34,7 @@ def test_execution_consistency(tmp_path, mode, mission_updates):
         for exe, filename in [("scan_planner_node", "sentry_planner.yaml"),
                               ("closed_loop_controller", "sentry_controllers.yaml")]:
             params = yaml.safe_load((config / filename).read_text())[
-                "/sentry_sim/" + exe]["ros__parameters"]
+                "/sentry_scan/" + exe]["ros__parameters"]
             if exe == "scan_planner_node":
                 params.update({"fsm.navi_mode": mode, "grid_map.frame_id": "odom",
                                "grid_map.body_height": 0.075, "grid_map.strict_sensor_pairing": True})

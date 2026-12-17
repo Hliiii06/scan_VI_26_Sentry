@@ -5,7 +5,7 @@
 int main(int argc, char **argv)
 {
   rclcpp::init(argc, argv);
-  auto node = std::make_shared<rclcpp::Node>("scan_planner_node", "/sentry_sim");
+  auto node = std::make_shared<rclcpp::Node>("scan_planner_node", "/sentry_scan");
   auto map = std::make_shared<GridMap>();
   map->initMap(node.get());
   int failures = 0;

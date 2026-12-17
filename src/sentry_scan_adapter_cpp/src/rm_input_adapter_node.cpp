@@ -165,9 +165,6 @@ class RmInputAdapter : public rclcpp::Node {
     health_period_ = declare_parameter<double>("health_period", 0.5);
     reset_on_unhealthy_ = declare_parameter<bool>("reset_on_unhealthy", true);
     reset_repeat_period_ = declare_parameter<double>("reset_repeat_period", 1.0);
-    jump_translation_ = declare_parameter<double>("localization_jump_translation", 0.5);
-    jump_rotation_ = declare_parameter<double>("localization_jump_rotation", 0.35);
-    jump_latch_duration_ = declare_parameter<double>("jump_latch_duration", 0.0);
 
     channels_["odom"].name = "odom";
     channels_["velocity"].name = "velocity";
@@ -209,7 +206,7 @@ class RmInputAdapter : public rclcpp::Node {
         std::chrono::duration<double>(health_period_), [this]() { publish_health(); });
 
     RCLCPP_WARN(get_logger(),
-                "RM input adapter (C++, SHADOW/TAKEOVER, read-only inputs). planning=%s task=n/a "
+                "RM input adapter: planning=%s "
                 "body=%s sensor=%s cloud_assume_planning_frame=%s source_age<=%.2fs "
                 "receive_age<=%.2fs max_future_stamp=%.3fs min_valid_points=%d",
                 planning_frame_.c_str(), body_frame_.c_str(), sensor_frame_.c_str(),
@@ -275,7 +272,7 @@ class RmInputAdapter : public rclcpp::Node {
     channel.last_valid = now_s();
     channel.last_receive = channel.last_valid;
     channel.last_frame = source;
-    if (!jump_latched_) channel.error.clear();
+    channel.error.clear();
   }
 
   // 拒绝时进行记录
@@ -755,9 +752,6 @@ class RmInputAdapter : public rclcpp::Node {
 
   std::vector<std::string> collect_reasons(double now) {
     std::vector<std::string> reasons;
-    if (jump_latched_ && now < jump_latched_until_) {
-      reasons.push_back(jump_reason_);
-    }
     for (const auto &[name, channel] : channels_) {
       if (!channel.error.empty()) {
         reasons.push_back(name + ": " + channel.error);
@@ -791,10 +785,6 @@ class RmInputAdapter : public rclcpp::Node {
   bool cloud_assume_planning_frame_{};
   double health_period_{}, reset_repeat_period_{};
   bool reset_on_unhealthy_{};
-  double jump_translation_{}, jump_rotation_{}, jump_latch_duration_{};
-  bool jump_latched_{false};
-  double jump_latched_until_{0.0};
-  std::string jump_reason_;
   double last_reset_{0.0};
   bool health_ok_{false};
   bool ever_healthy_{false};

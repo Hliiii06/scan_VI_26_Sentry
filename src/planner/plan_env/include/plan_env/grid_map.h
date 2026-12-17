@@ -100,7 +100,7 @@ struct MappingParameters {
   bool cloud_is_world_;
   bool need_extrinsic_;
   // 可选：要求点云与其射线原点按消息时间戳配对（真实传感器输入用）。
-  // 默认 false，保持仿真的"各自缓存最新值"行为不变。
+  // 实车启动文件默认开启严格配对。
   bool strict_sensor_pairing_;
   double sensor_pairing_tolerance_;
   Eigen::Matrix4d lidar_extrinsic_;
@@ -285,7 +285,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_inf_pub_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr sliding_map_bbox_pub_;
-  // 每接受一帧经过配对检查的点云就发布其 header：供影子保护层判断"规划地图是否真的在更新"。
+  // 每接受一帧经过配对检查的点云就发布其 header：用于诊断规划地图更新。
   // 拒绝的云不发布，因此该话题静默 == 地图没有新数据。
   rclcpp::Publisher<std_msgs::msg::Header>::SharedPtr cloud_update_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr unknown_pub_;

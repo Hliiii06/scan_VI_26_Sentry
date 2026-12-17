@@ -3,12 +3,7 @@
 <package format="3">
   <name>sentry_scan_adapter_cpp</name>
   <version>0.1.0</version>
-  <description>
-    C++ runtime adapter for the RM -> SCAN-Planner shadow/takeover path:
-    reads real odom/velocity/cloud, publishes body_pose/sensor_pose/cloud in the planning frame,
-    and provides the command gate (default-disabled) that is the only SCAN-side publisher
-    allowed to reach the chassis topic. Shadow-only tooling stays in the Python package.
-  </description>
+  <description>Super-LIO input and task adapters, launch and RViz for the RM omnidirectional chassis.</description>
   <maintainer email="dev@example.com">adapt_VI_26_Sentry</maintainer>
   <license>MIT</license>
 
@@ -27,18 +22,22 @@
   <depend>scan_planner_msgs</depend>
   <depend>eigen</depend>
 
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <exec_depend>scan_planner</exec_depend>
+
+  <test_depend>launch_testing_ament_cmake</test_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_cmake_pytest</test_depend>
-  <test_depend>ament_index_python</test_depend>
-  <test_depend>launch</test_depend>
-  <test_depend>launch_ros</test_depend>
   <test_depend>python3-pytest</test_depend>
   <test_depend>python3-numpy</test_depend>
-  <test_depend>python3-yaml</test_depend>
   <test_depend>rclpy</test_depend>
   <test_depend>sensor_msgs_py</test_depend>
   <test_depend>tf2_msgs</test_depend>
   <test_depend>visualization_msgs</test_depend>
-  <test_depend>scan_planner</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

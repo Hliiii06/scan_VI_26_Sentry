@@ -28,11 +28,9 @@ namespace scan_planner
     have_target_ = false;
     have_odom_ = false;
     rviz_height_ready_ = false;
-    go2_execution_frozen_ = false;
     flag_escape_emergency_ = true;
     need_hover_stop_ = false;
     replan_fail_count_ = 0;
-    last_freeze_update_time_ = node_->now();
 
     /*  fsm param  */
     navi_mode_ = load_parameter<int>(node_, "fsm.navi_mode", -1);
@@ -108,9 +106,6 @@ namespace scan_planner
     odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
         "body_pose", rclcpp::SensorDataQoS(),
         std::bind(&SCANReplanFSM::odometryCallback, this, std::placeholders::_1));
-    go2_execution_frozen_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
-        "planning/go2_execution_frozen", 10,
-        std::bind(&SCANReplanFSM::go2ExecutionFrozenCallback, this, std::placeholders::_1));
     // 取消是任务级操作：只清跟踪器的轨迹不足以停止任务，规划器仍会继续发布轨迹。
     // 因此 FSM 也订阅同一取消输入，取消目标并停止发布。
     reset_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
@@ -617,9 +612,7 @@ namespace scan_planner
 
     have_odom_ = true;
     publishSelfInflationMarker();
-    // Mode 2 自动起步：必须等到**已经有云输入**。否则第一帧 odom 就会在地图为空的
-    // 情况下规划，局部轨迹的碰撞/可行性检查失去意义（影子接入实测：连续 dynamic
-    // feasibility failed 999 次、没有任何轨迹；仿真里因为渲染几乎同时到达而侥幸不触发）。
+    // Mode 2 在首帧有效点云到达后开始规划，避免在空地图上检查碰撞。
     if (navi_mode_ == NAVI_MODE::PRESET_TARGET && !preset_started_
         && planner_manager_ && planner_manager_->grid_map_
         && planner_manager_->grid_map_->hasCloudData())
@@ -627,11 +620,6 @@ namespace scan_planner
       preset_started_ = true;
       planGlobalTrajbyGivenWps();
     }
-  }
-
-  void SCANReplanFSM::go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
-  {
-    go2_execution_frozen_ = msg->data;
   }
 
   void SCANReplanFSM::statusCallback(Status::ConstSharedPtr msg)
@@ -734,20 +722,6 @@ namespace scan_planner
     RCLCPP_WARN(node_->get_logger(),
                 "Task cancelled: target and planned trajectory cleared; "
                 "waiting for a new goal before any further motion");
-  }
-
-  void SCANReplanFSM::updateLocalTrajTimeFreeze()
-  {
-    const rclcpp::Time now = node_->now();
-    double dt = (now - last_freeze_update_time_).seconds();
-    last_freeze_update_time_ = now;
-
-    if (dt <= 0.0 || dt > 0.2)
-      return;
-
-    LocalTrajData *info = &planner_manager_->local_data_;
-    if (go2_execution_frozen_ && info->start_time_.seconds() > 1e-5)
-      info->start_time_ += rclcpp::Duration::from_seconds(dt);
   }
 
   double SCANReplanFSM::getOdomYaw() const
@@ -877,7 +851,6 @@ namespace scan_planner
     std_msgs::msg::Bool heartbeat;
     heartbeat.data = true;
     planner_heartbeat_pub_->publish(heartbeat);
-    updateLocalTrajTimeFreeze();
 
     if (reset_requested_)
     {
@@ -1205,7 +1178,6 @@ namespace scan_planner
 
   void SCANReplanFSM::checkCollisionCallback()
   {
-    updateLocalTrajTimeFreeze();
 
     LocalTrajData *info = &planner_manager_->local_data_;
     auto map = planner_manager_->grid_map_;

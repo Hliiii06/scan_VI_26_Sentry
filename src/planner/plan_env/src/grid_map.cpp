@@ -990,7 +990,7 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
   }
 
   // 严格配对模式（真实传感器输入）：只接受与当前射线原点同时间的云，
-  // 否则拒绝该帧而不是把"最新 pose + 旧云"混在一起。仿真默认关闭该模式。
+  // 否则拒绝该帧而不是把"最新 pose + 旧云"混在一起。
   if (mp_.strict_sensor_pairing_)
   {
     if (!md_.has_ray_stamp_)
@@ -1072,7 +1072,7 @@ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr 
   md_.occ_need_update_ = true;
 
   // 只有真正接受了这帧云（配对通过、非空、且有有效点）才发布心跳，
-  // 供影子保护层把"地图是否在更新"纳入门控。
+  // 发布已接受的点云时间戳，便于诊断地图更新。
   std_msgs::msg::Header update;
   update.stamp = img->header.stamp;
   update.frame_id = mp_.frame_id_;

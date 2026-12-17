@@ -23,7 +23,7 @@ namespace scan_planner
     using MarkerArrayPublisher = rclcpp::Publisher<visualization_msgs::msg::MarkerArray>;
     rclcpp::Node *node_{nullptr};
     // 可配置的 marker frame：为空时保持上游硬编码（world/map），
-    // 影子接入时设为规划系（如 odom），避免显示与规划系不一致。
+    // 实车启动时设为规划系（如 odom），避免显示与规划系不一致。
     std::string frame_override_;
     std::string frameId(const std::string &legacy) const
     {
